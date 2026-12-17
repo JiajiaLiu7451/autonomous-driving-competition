@@ -1,0 +1,5 @@
+# 核心算法与本地 v1/v2/v3 离线裁判沙盒仅依赖 Python 3.9+ 标准库即可闭环运行
+# 线上 MetaCar 多车协同仿真平台与可选 --bev 多车战术鸟瞰监控窗依赖：
+numpy>=1.22.0
+opencv-python>=4.7.0
+metacar-multiagent>=0.1.4

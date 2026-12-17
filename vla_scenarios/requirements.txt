@@ -1,0 +1,14 @@
+# 元动力 MetaCar V0.4.0 VLA 全离线轻量流水线依赖（零 PyTorch 运行时依赖）
+# metacar SDK 由仿真平台提供
+numpy>=1.24.0
+opencv-python>=4.8.0
+pydantic>=2.0.0
+pillow>=10.0.0
+onnxruntime>=1.17.0
+rapidocr>=3.0.0
+pyclipper>=1.2.1
+Shapely>=1.7.1
+PyYAML>=6.0
+omegaconf>=2.3.0
+tqdm>=4.66.0
+colorlog>=6.7.0

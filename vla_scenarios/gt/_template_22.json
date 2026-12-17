@@ -1,0 +1,27 @@
+{
+  "task_kind": "2.2",
+  "sub_scene_name": "2.2_scene_example",
+  "notes": "请把本场景应上报的全部违停车编号填入 violating_sticker_ids；建议在 vehicles 中同时列出正常停放车，若暂不清楚坐标可填 null。",
+  "violating_sticker_ids": [
+    "B-01",
+    "B-03",
+    "B-06",
+    "B-08"
+  ],
+  "vehicles": [
+    {
+      "id": "B-01",
+      "x": 34.5,
+      "y": 26.4,
+      "illegal": true,
+      "note": "禁停区违停"
+    },
+    {
+      "id": "B-02",
+      "x": 20.0,
+      "y": 0.0,
+      "illegal": false,
+      "note": "正常车位合法停放（用于区分 FP_ZONE_OR_RULE 与 FP_OCR_MISREAD）"
+    }
+  ]
+}

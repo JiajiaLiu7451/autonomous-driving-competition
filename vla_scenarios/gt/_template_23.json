@@ -1,0 +1,50 @@
+{
+  "task_kind": "2.3",
+  "sub_scene_name": "2.3_scene_example",
+  "notes": "rules 为每条规则编号的标准答案（颜色指车身颜色）；vehicles 为场内静态车辆清单，坐标/颜色/车型未知可填 null。",
+  "rules": {
+    "R01": {
+      "raw_text": "R01不允许蓝色小轿车",
+      "violating_sticker_ids": [
+        "C-02",
+        "C-06"
+      ]
+    },
+    "R02": {
+      "raw_text": "R02禁止三轮车",
+      "violating_sticker_ids": [
+        "C-04"
+      ]
+    }
+  },
+  "vehicles": [
+    {
+      "id": "C-02",
+      "x": -9.5,
+      "y": -17.4,
+      "body_color": "blue",
+      "vehicle_type": "car",
+      "rules": [
+        "R01"
+      ]
+    },
+    {
+      "id": "C-04",
+      "x": 17.1,
+      "y": 1.0,
+      "body_color": "green",
+      "vehicle_type": "tricycle",
+      "rules": [
+        "R02"
+      ]
+    },
+    {
+      "id": "C-01",
+      "x": 17.6,
+      "y": 9.2,
+      "body_color": "white",
+      "vehicle_type": "car",
+      "rules": []
+    }
+  ]
+}

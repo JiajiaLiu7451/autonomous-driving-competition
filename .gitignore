@@ -1,0 +1,51 @@
+# ==========================================
+# 仅保留代码子目录，忽略根目录的教程、文档、压缩包与备份
+# ==========================================
+/*
+!.gitignore
+!run_vla_stage3_bezier.py
+!factory_logistics/
+!scenarios_27_tiered/
+!vla_dynamic_s3/
+!vla_scenarios/
+
+# 忽略教程文档、说明文档与压缩包
+*.pdf
+*.docx
+*.html
+*.zip
+**/STUDENT_TUTORIAL.md
+**/build_student_docx.py
+**/generate_diagrams.py
+scenarios_27_tiered/readme.md
+scenarios_27_tiered/scenarios_27_tiered/docs/
+
+# 忽略虚拟环境、IDE 配置与 Python 缓存
+.conda/
+.venv/
+venv/
+_pip_tmp/
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+
+# 忽略运行日志、抓图与录屏数据
+logs/
+captures/
+recordings/
+dist_submit/
+
+# 忽略本地模型权重与二进制运行库（仅保留说明文件）
+vla_scenarios/models/*
+!vla_scenarios/models/README.md
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.dll
+*.exe
