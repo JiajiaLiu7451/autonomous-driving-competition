@@ -80,11 +80,13 @@ class TaskScheduler:
         self._patrol_nodes: list[Point2D] = []
         self._patrol_node_lanes: list[str] = []
         self._node_visited_at_s: dict[int, float] = {}
+        self._visited_patrol_coords: list[tuple[float, float, float]] = []
         self._explore_epoch_s: float = 0.0
         self._last_explore_stage: tuple[int, int, int] = (-1, -1, -1)
         self._locked_frontier_by_vid: dict[tuple[str, str], tuple[int, float]] = {}
         self._last_patrol_idx_by_vid: dict[str, int] = {}
         self._unreachable_goals_by_vid: dict[tuple[str, int, int], float] = {}
+        self._static_block_since_by_vid: dict[str, tuple[str, float]] = {}
 
     def _select_strategy(self) -> str:
         s = self.cfg.strategy.lower()
@@ -224,29 +226,36 @@ class TaskScheduler:
         from_yaw = ego.pose.yaw if ego is not None else None
 
         if anchor is None:
-            if not (self.world.task_state.all_signals_verified and not self._is_scan_completed()):
+            can_prestage_rb = self.world.task_state.all_signals_verified or (
+                self.world.task_state.verified_signal_count >= max(1, self.world.task_state.total_signal_count - 1)
+                and self.world.active_signal is not None
+                and self.world.active_signal.anchor is not None
+            )
+            if not (can_prestage_rb and not self._is_scan_completed()):
                 return None
-            # 双端封闭口外围探测（如实景东口 ob_close_c3/c4 与西口 ob_close_c1/c2）：优先探测远端/靠近必经点 O 的东口，若已抵近 16m 仍未见路障则立即切另一端！
+            # 双端封闭口外围探测（如实景东口 ob_close_c3/c4 与西口 ob_close_c1/c2）：优先探测远端/靠近必经点 O 的东口，若三信号已齐备且抵近 16m 仍未见路障则立即切另一端！
             if self.world.closure_hint_points:
                 mouths = self._extract_closure_mouth_anchors()
                 probed_empty: set[int] = getattr(self, "_probed_empty_mouths", set())
                 if not hasattr(self, "_probed_empty_mouths"):
                     self._probed_empty_mouths = probed_empty
-                for m_idx, m_xy in enumerate(mouths):
-                    if any(dist(e.center_xy[0], e.center_xy[1], m_xy[0], m_xy[1]) <= 15.5 for e in self.world.egos.values()):
-                        probed_empty.add(m_idx)
+                if self.world.task_state.all_signals_verified:
+                    for m_idx, m_xy in enumerate(mouths):
+                        if any(dist(e.center_xy[0], e.center_xy[1], m_xy[0], m_xy[1]) <= 15.5 for e in self.world.egos.values()):
+                            probed_empty.add(m_idx)
                 active_mouths = [m_xy for idx, m_xy in enumerate(mouths) if idx not in probed_empty] or mouths
                 chosen_hint = active_mouths[slot_idx % len(active_mouths)]
+                is_prestage = not self.world.task_state.all_signals_verified
                 pt_hint = self.graph.find_safe_standoff_point(
                     role,
                     chosen_hint,
-                    desired_dist_m=10.5,
-                    min_dist_m=4.8,
-                    max_dist_m=19.5,
+                    desired_dist_m=22.0 if is_prestage else 10.5,
+                    min_dist_m=15.5 if is_prestage else 4.8,
+                    max_dist_m=27.5 if is_prestage else 19.5,
                     blocked_roads=b_roads,
                     blocked_lanes=b_lanes,
-                    from_xy=from_xy,
-                    from_yaw=from_yaw,
+                    from_xy=None if is_prestage else from_xy,
+                    from_yaw=None if is_prestage else from_yaw,
                 )
                 if pt_hint is not None:
                     return pt_hint
@@ -305,7 +314,22 @@ class TaskScheduler:
             if cur_ln is not None:
                 busy.add(cur_ln.lane_id)
             entry = self._locked_routes.get(t_vid)
-            if entry is not None:
+            if entry is not None and entry[5].ok and len(entry[5].points) >= 2:
+                rt = entry[5]
+                pr_t = project_onto_path(rt.points, rt.s_table, t_ego.center_xy[0], t_ego.center_xy[1])
+                sink_traps = self.graph.sink_trap_lanes_truck
+                for lid in rt.lane_ids:
+                    if lid == rt.lane_ids[-1] or lid in sink_traps or len(self.graph.adj.get(lid, ())) == 0:
+                        busy.add(lid)
+                        continue
+                    ln_obj = self.graph.lanes.get(lid)
+                    if ln_obj is None:
+                        continue
+                    mid_xy = ln_obj.centerline[len(ln_obj.centerline) // 2]
+                    pr_m = project_onto_path(rt.points, rt.s_table, mid_xy[0], mid_xy[1])
+                    if -6.0 <= (pr_m.s - pr_t.s) <= 58.0:
+                        busy.add(lid)
+            elif entry is not None:
                 busy.update(entry[5].lane_ids)
         return busy
 
@@ -364,7 +388,7 @@ class TaskScheduler:
                 prev_hold is not None
                 and cur_ln is not None
                 and cur_ln.lane_id not in busy_lanes
-                and (10.0 <= dist(prev_hold[0], prev_hold[1], berth_anchor[0], berth_anchor[1]) <= 28.2)
+                and (10.0 <= dist(prev_hold[0], prev_hold[1], berth_anchor[0], berth_anchor[1]) <= 28.8)
                 and not any(dist(prev_hold[0], prev_hold[1], ax, ay) < 9.5 for ax, ay in avoid_points)
             ):
                 pr_now = project_onto_path(cur_ln.centerline, cur_ln.s_table, ego.center_xy[0], ego.center_xy[1])
@@ -372,12 +396,12 @@ class TaskScheduler:
                 if dist(ego.center_xy[0], ego.center_xy[1], prev_hold[0], prev_hold[1]) <= 2.4 or pr_hold.s >= pr_now.s - 1.2:
                     return prev_hold
             d_now = dist(ego.center_xy[0], ego.center_xy[1], berth_anchor[0], berth_anchor[1])
-            if 10.5 <= d_now <= 27.6 and cur_ln is not None and cur_ln.lane_id not in busy_lanes:
+            if 10.5 <= d_now <= 28.5 and cur_ln is not None and cur_ln.lane_id not in busy_lanes:
                 pr_now = project_onto_path(cur_ln.centerline, cur_ln.s_table, ego.center_xy[0], ego.center_xy[1])
                 brake_d = (ego.speed_mps * ego.speed_mps) / (2.0 * 1.85) + (1.2 if ego.speed_mps > 0.6 else 0.0)
                 s_hold = min(cur_ln.length_m - 1.0, pr_now.s + brake_d)
                 hx, hy, _ = point_at_arc_length(cur_ln.centerline, cur_ln.s_table, max(0.0, s_hold))
-                if (10.0 <= dist(hx, hy, berth_anchor[0], berth_anchor[1]) <= 28.2) and not any(
+                if (10.0 <= dist(hx, hy, berth_anchor[0], berth_anchor[1]) <= 28.8) and not any(
                     dist(hx, hy, ax, ay) < 9.5 for ax, ay in avoid_points
                 ):
                     lock_map[b_lock_key] = (hx, hy)
@@ -387,13 +411,13 @@ class TaskScheduler:
                 ):
                     lock_map[b_lock_key] = ego.center_xy
                     return ego.center_xy
-        # 严格控制在 [11.5m, 26.0m]（贴近 19.5m）并按有向图 ETA 就近选道，杜绝跨双黄线选对向车道绕全图 1km 导致观测窗口过期！
+        # 严格控制在 [11.5m, 28.4m]（贴近 19.5m，兼容对侧 27.2m 双向主干道非阻塞驻点）并按有向图 ETA 就近选道，杜绝绕全图 1.4km 导致观测窗口过期！
         pt = self.graph.find_safe_standoff_point(
             role,
             berth_anchor,
             desired_dist_m=19.5,
             min_dist_m=11.5,
-            max_dist_m=26.0,
+            max_dist_m=28.4,
             blocked_roads=self.matrices.effective_blocked_roads,
             blocked_lanes=self.matrices.effective_blocked_lanes,
             avoid_points=avoid_points,
@@ -408,7 +432,7 @@ class TaskScheduler:
                 berth_anchor,
                 desired_dist_m=21.0,
                 min_dist_m=8.0,
-                max_dist_m=26.8,
+                max_dist_m=28.8,
                 blocked_roads=self.matrices.effective_blocked_roads,
                 blocked_lanes=self.matrices.effective_blocked_lanes,
                 avoid_points=avoid_points,
@@ -429,6 +453,8 @@ class TaskScheduler:
         self._patrol_grid_sig = grid_sig
         self._patrol_nodes.clear()
         self._patrol_node_lanes.clear()
+        if len(self.graph.lanes) >= 150:
+            self._node_visited_at_s.clear()
 
         tour = self.graph.build_30m_coverage_tour("signal", blocked_roads=b_roads, blocked_lanes=b_lanes)
         if not tour:
@@ -440,15 +466,30 @@ class TaskScheduler:
             if ln is not None:
                 self._patrol_nodes.append(pt)
                 self._patrol_node_lanes.append(ln.lane_id)
+        if len(self.graph.lanes) >= 150:
+            visit_r = 18.5
+            for idx, (nx, ny) in enumerate(self._patrol_nodes):
+                best_ts = -1e6
+                for vx, vy, vts in self._visited_patrol_coords:
+                    if vts > best_ts and dist(nx, ny, vx, vy) <= visit_r:
+                        best_ts = vts
+                if best_ts > -1e5:
+                    self._node_visited_at_s[idx] = best_ts
 
     def _update_exploration_coverage(self) -> None:
         self._ensure_patrol_grid()
         if not self._patrol_nodes:
             return
+        is_large_522 = len(self.graph.lanes) >= 150
+        sig_stage = (
+            (1 if self.world.task_state.all_signals_verified else 0)
+            if is_large_522
+            else self.world.task_state.verified_signal_count
+        )
         stage = (
-            self.world.task_state.verified_signal_count,
+            sig_stage,
             1 if self._is_scan_completed() else 0,
-            len(self.world.berths),
+            0 if is_large_522 else len(self.world.berths),
         )
         if stage != self._last_explore_stage:
             self._last_explore_stage = stage
@@ -456,11 +497,19 @@ class TaskScheduler:
             self._locked_frontier_by_vid.clear()
 
         now_s = self.world.sim_time_s
+        visit_r = 18.5 if is_large_522 else 24.5
         for ego in self.world.egos.values():
             ex, ey = ego.center_xy
+            if not self._visited_patrol_coords or all(
+                dist(ex, ey, vx, vy) > 6.0 or (now_s - vts) > 2.0
+                for vx, vy, vts in self._visited_patrol_coords[-8:]
+            ):
+                self._visited_patrol_coords.append((ex, ey, now_s))
             for idx, (nx, ny) in enumerate(self._patrol_nodes):
-                if dist(ex, ey, nx, ny) <= 24.5:
+                if dist(ex, ey, nx, ny) <= visit_r:
                     self._node_visited_at_s[idx] = now_s
+                    if is_large_522:
+                        self._last_patrol_idx_by_vid[ego.vehicle_id] = idx
 
     def _next_frontier_patrol_goal(
         self,
@@ -490,6 +539,11 @@ class TaskScheduler:
             blocked_lanes=b_lanes,
         )
         mc = self.graph.mutex_center
+        plaza_scc = (
+            self.graph.get_truck_plaza_scc(b_roads, b_lanes)
+            if (arterial_only and len(self.graph.lanes) >= 150)
+            else set()
+        )
         valid_indices = [
             i
             for i, lid in enumerate(self._patrol_node_lanes)
@@ -500,9 +554,9 @@ class TaskScheduler:
             and (
                 not arterial_only
                 or (
-                    self.graph.lanes[lid].length_m >= 26.0
-                    and self.graph.lanes[lid].min_curve_radius_m >= 18.0
-                    and (mc is None or dist(self._patrol_nodes[i][0], self._patrol_nodes[i][1], mc[0], mc[1]) <= 155.0)
+                    self.graph.lanes[lid].length_m >= 24.0
+                    and self.graph.lanes[lid].min_curve_radius_m >= 12.5
+                    and (not plaza_scc or lid in plaza_scc)
                 )
             )
             and self._unreachable_goals_by_vid.get(
@@ -523,17 +577,30 @@ class TaskScheduler:
             )
         ]
         if not valid_indices:
+            valid_indices = [
+                i
+                for i, lid in enumerate(self._patrol_node_lanes)
+                if lid in self.graph.lanes
+                and self.graph.lanes[lid].road_id not in b_roads
+                and lid not in b_lanes
+                and not (forbid_mutex and self.graph.lanes[lid].touches_central_mutex)
+            ]
+        if not valid_indices:
             return None
 
+        is_large_522_f = len(self.graph.lanes) >= 150
+        reach_tol_m = 18.0 if is_large_522_f else 10.0
+        lock_ttl_s = 110.0 if is_large_522_f else 32.0
         lock_key = (ego.vehicle_id, purpose_key)
         locked = self._locked_frontier_by_vid.get(lock_key)
         if locked is not None:
             l_idx, l_since = locked
             if (
                 l_idx in valid_indices
-                and (now_s - l_since) <= 32.0
+                and (now_s - l_since) <= lock_ttl_s
+                and (not is_large_522_f or ego.stalled_duration_s < 7.5)
                 and self._node_visited_at_s.get(l_idx, -1e6) < self._explore_epoch_s
-                and dist(ego.center_xy[0], ego.center_xy[1], self._patrol_nodes[l_idx][0], self._patrol_nodes[l_idx][1]) > 10.0
+                and dist(ego.center_xy[0], ego.center_xy[1], self._patrol_nodes[l_idx][0], self._patrol_nodes[l_idx][1]) > reach_tol_m
             ):
                 return self._patrol_nodes[l_idx]
 
@@ -554,22 +621,24 @@ class TaskScheduler:
                 ux, uy = dx / norm, dy / norm
             ref_x, ref_y = mc
 
+        is_large_map = len(self.graph.lanes) >= 150
         other_explorers = [
-            o_ego.center_xy
+            (o_ego.center_xy, o_ego.role)
             for oid, o_ego in self.world.egos.items()
-            if oid != ego.vehicle_id and oid not in self.world.delivered_berth_by_truck
+            if oid != ego.vehicle_id
+            and oid not in self.world.delivered_berth_by_truck
+            and not (o_ego.role == "truck" and abs(o_ego.speed_mps) < 0.35)
         ]
 
         best_idx = unvisited[0]
         best_cost = float("inf")
         n_total_tour = max(1, len(self._patrol_nodes))
         prev_tour_idx = self._last_patrol_idx_by_vid.get(ego.vehicle_id)
-        is_large_map = len(self.graph.lanes) >= 120
 
         for idx in unvisited:
             px, py = self._patrol_nodes[idx]
             d_self = dist(ego.center_xy[0], ego.center_xy[1], px, py)
-            if d_self < 10.0 and len(unvisited) > 1:
+            if d_self < reach_tol_m and len(unvisited) > 1:
                 continue
             eta_s = self.graph.estimate_eta(
                 ego.role,
@@ -589,31 +658,38 @@ class TaskScheduler:
                 if min_dc < repulse_r:
                     claim_pen += (repulse_r - min_dc) * (0.45 if prefer_warehouse else 0.85)
             if other_explorers and not prefer_warehouse:
-                min_do = min(dist(px, py, ox, oy) for ox, oy in other_explorers)
-                # Voronoi 多车空间分片排斥：若某前沿点距队友更近，引导本车优先覆盖自身专属象限走廊，根除双车串联扫同一条街！
-                if min_do < d_self + 18.0:
-                    claim_pen += (d_self + 18.0 - min_do) * 0.52
+                in_truck_inner_box = mc is None or (abs(px - mc[0]) <= 90.0 and abs(py - mc[1]) <= 112.0)
+                eff_others = [
+                    oxy
+                    for oxy, orole in other_explorers
+                    if not (is_large_map and orole == "truck" and not in_truck_inner_box)
+                ]
+                if eff_others:
+                    min_do = min(dist(px, py, ox, oy) for ox, oy in eff_others)
+                    # Voronoi 多车空间分片排斥（522 道路大图内圈卡车绝不排斥外环信号点，防止外环东区饥饿！）
+                    if min_do < d_self + 18.0:
+                        claim_pen += (d_self + 18.0 - min_do) * 0.52
 
-            # 有向 Or-opt 回路连续性偏置 + 大图内圈核心干线优先（仅在 >=120 车道的 522 道路大图启用，保持中小型冲刺地图最短 ETA 极速收敛）
+            # 有向 Or-opt 回路连续性偏置（522 道路大图严格顺应 Or-opt 有向 TSP 回路减少跨区折返）
             tour_order_pen = 0.0
-            if is_large_map and prev_tour_idx is not None and n_total_tour >= 6:
+            if is_large_522_f and prev_tour_idx is not None and n_total_tour >= 6:
                 cyc_step = (idx - prev_tour_idx) % n_total_tour
                 if cyc_step > 0:
-                    tour_order_pen = min(11.5, (cyc_step - 1) * 0.42)
-            outer_rim_pen = 0.0
-            if is_large_map and (not prefer_warehouse) and mc is not None:
-                d_mc = dist(px, py, mc[0], mc[1])
-                if d_mc > 142.0:
-                    outer_rim_pen = (d_mc - 142.0) * 0.16
+                    tour_order_pen = min(26.0, (cyc_step - 1) * 1.35)
+            elif is_large_map and prev_tour_idx is not None and n_total_tour >= 6:
+                cyc_step = (idx - prev_tour_idx) % n_total_tour
+                if cyc_step > 0:
+                    tour_order_pen = min(9.5, (cyc_step - 1) * 0.35)
 
             wh_bonus = ((px - ref_x) * ux + (py - ref_y) * uy) * 0.24 if prefer_warehouse else 0.0
-            cost = eta_s + claim_pen + tour_order_pen + outer_rim_pen - wh_bonus
+            cost = eta_s + claim_pen + tour_order_pen - wh_bonus
             if cost < best_cost:
                 best_cost = cost
                 best_idx = idx
 
         self._locked_frontier_by_vid[lock_key] = (best_idx, now_s)
-        self._last_patrol_idx_by_vid[ego.vehicle_id] = best_idx
+        if not is_large_522_f:
+            self._last_patrol_idx_by_vid[ego.vehicle_id] = best_idx
         return self._patrol_nodes[best_idx]
 
     def _patrol_discovery_goal(self, slot_idx: int = 0) -> Point2D | None:
@@ -781,7 +857,7 @@ class TaskScheduler:
             if active_sig is not None:
                 if active_sig.anchor is not None:
                     d_sig_car = dist(s_ego.center_xy[0], s_ego.center_xy[1], active_sig.anchor[0], active_sig.anchor[1])
-                    truck_much_closer = any(
+                    truck_much_closer = (len(self.graph.lanes) < 150) and any(
                         dist(t.center_xy[0], t.center_xy[1], active_sig.anchor[0], active_sig.anchor[1]) <= 26.0
                         and dist(t.center_xy[0], t.center_xy[1], active_sig.anchor[0], active_sig.anchor[1]) + 14.0 < d_sig_car
                         for t in trucks
@@ -911,7 +987,28 @@ class TaskScheduler:
         # 2) 运输车分工：顺路近距信号/盲区协同搜索 -> 路口线前待命/互斥通过 -> 泊位精确停靠交付（若待公开则过岛后协同巡检仓区）
         for t_ego in trucks:
             vid = t_ego.vehicle_id
+            cp_o_trk = self.world.checkpoint_o
+            sig_reachable_o = any(
+                t.kind == "CHECKPOINT_O"
+                and s_vid in self.world.egos
+                and self.world.egos[s_vid].stalled_duration_s < 12.0
+                for s_vid, t in out.items()
+            )
             if vid in self.world.delivered_berth_by_truck:
+                if (
+                    scan_done
+                    and cp_o_trk is not None
+                    and (not cp_o_trk.completed)
+                    and cp_o_trk.anchor is not None
+                    and not sig_reachable_o
+                ):
+                    out[vid] = CandidateTask(
+                        task_id="checkpoint_o",
+                        kind="CHECKPOINT_O",
+                        target_object_id=cp_o_trk.object_id,
+                        goal_xy=cp_o_trk.anchor,
+                        allowed_roles=("truck", "signal"),
+                    )
                 continue
 
             if active_sig is not None:
@@ -924,7 +1021,14 @@ class TaskScheduler:
                     no_signal_car = len(signals) == 0 or all(
                         s.stalled_duration_s >= self.cfg.stall_reassign_timeout_s for s in signals
                     )
-                    if d_sig <= 9.0 or (d_sig <= 26.0 and d_sig + 14.0 < d_sig_car) or no_signal_car:
+                    on_outer_tjunc_rim = (
+                        len(self.graph.lanes) >= 150
+                        and not no_signal_car
+                        and d_sig > 10.0
+                    )
+                    if (not on_outer_tjunc_rim) and (
+                        d_sig <= 9.0 or (d_sig <= 26.0 and d_sig + 14.0 < d_sig_car) or no_signal_car
+                    ):
                         out[vid] = CandidateTask(
                             task_id=f"sig_{active_sig.object_id}",
                             kind="SIGNAL_ACTIVE",
@@ -932,18 +1036,37 @@ class TaskScheduler:
                             goal_xy=active_sig.anchor,
                         )
                         continue
+                    # 522 道路大图上卡车直赴中央环岛停止线零压线预占位待命（扫码完 0s 空窗过岛），信号车独享无干扰高速巡检！
+                    early_preposition_cap = 0 if len(self.graph.lanes) >= 150 else 3
+                    has_blind_upcoming = any((not s.verified) and s.anchor is None for s in self.world.upcoming_signals)
+                    if has_blind_upcoming and self.world.task_state.verified_signal_count < early_preposition_cap:
+                        patrol_pt = self._next_frontier_patrol_goal(
+                            t_ego,
+                            f"pre_find_sig_{active_sig.object_id}",
+                            claimed_pts=claimed_frontiers,
+                            arterial_only=(len(signals) > 0 and len(self.graph.lanes) >= 150),
+                        )
+                        if patrol_pt is not None:
+                            claimed_frontiers.append(patrol_pt)
+                            out[vid] = CandidateTask(
+                                task_id=f"pre_explore_sig_{active_sig.object_id}_{vid}",
+                                kind="SIGNAL_ACTIVE",
+                                target_object_id=active_sig.object_id,
+                                goal_xy=patrol_pt,
+                            )
+                            continue
                 else:
-                    # v1 保底安全分工：若有健康信号车在线，当已确认 >=2 个信号时卡车提前赴环岛进口停止线待命（扫码完 0s 过岛）；
-                    # 前期辅助盲扫时卡车严格限制在 R>=18m、长 >=26m 的内圈宽阔主干道巡航，绝不钻外围窄弯小巷！
+                    # 522 道路大图上有健康信号车在线时，卡车直接赴中央环岛进口停止线零压线预占位待命！
                     has_healthy_sig_car = len(signals) > 0 and any(
                         s.stalled_duration_s < self.cfg.stall_reassign_timeout_s for s in signals
                     )
-                    if (not has_healthy_sig_car) or self.world.task_state.verified_signal_count < 2:
+                    early_preposition_cap = 0 if len(self.graph.lanes) >= 150 else 3
+                    if (not has_healthy_sig_car) or self.world.task_state.verified_signal_count < early_preposition_cap:
                         patrol_pt = self._next_frontier_patrol_goal(
                             t_ego,
                             f"find_sig_{active_sig.object_id}",
                             claimed_pts=claimed_frontiers,
-                            arterial_only=(has_healthy_sig_car and len(self.graph.lanes) >= 120),
+                            arterial_only=(has_healthy_sig_car and len(self.graph.lanes) >= 150),
                         )
                         if patrol_pt is not None:
                             claimed_frontiers.append(patrol_pt)
@@ -980,11 +1103,10 @@ class TaskScheduler:
                     )
                     continue
 
-            # 若无信号车或信号车受阻且必经点 O 尚未完成，卡车过完环岛顺路拿下必经点 O
+            # 若无信号车或信号车在封闭口死胡同正向不可达且必经点 O 尚未完成，卡车过完环岛顺路拿下必经点 O
             cp_o = self.world.checkpoint_o
             if scan_done and cp_o is not None and (not cp_o.completed) and cp_o.anchor is not None:
-                sig_doing_o = any(t.kind == "CHECKPOINT_O" for t in out.values())
-                if not sig_doing_o:
+                if not sig_reachable_o:
                     out[vid] = CandidateTask(
                         task_id="checkpoint_o",
                         kind="CHECKPOINT_O",
@@ -1007,23 +1129,27 @@ class TaskScheduler:
                     exclusive_vehicle_id=vid,
                 )
             elif vid in self.world.completed_junction_trucks:
-                # 已完成环岛通行但目标泊位仍处于‘指定泊位待公开’：与信号车分区遍历仓区加速触发泊位公开与第二份观测！
-                disc_pt = self._next_frontier_patrol_goal(
-                    t_ego,
-                    "discover_pending_berth_truck",
-                    claimed_pts=claimed_frontiers,
-                    prefer_warehouse=True,
+                has_healthy_sig_car = len(signals) > 0 and any(
+                    s.stalled_duration_s < self.cfg.stall_reassign_timeout_s for s in signals
                 )
-                if disc_pt is not None:
-                    claimed_frontiers.append(disc_pt)
-                    out[vid] = CandidateTask(
-                        task_id=f"discover_pending_berth_{vid}",
-                        kind="CO_OBS_BERTH",
-                        target_object_id=bid,
-                        goal_xy=disc_pt,
-                        allowed_roles=("truck",),
-                        exclusive_vehicle_id=vid,
+                if len(self.graph.lanes) < 150 or not has_healthy_sig_car:
+                    # 已完成环岛通行但目标泊位仍处于‘指定泊位待公开’：与信号车分区遍历仓区加速触发泊位公开与第二份观测！
+                    disc_pt = self._next_frontier_patrol_goal(
+                        t_ego,
+                        "discover_pending_berth_truck",
+                        claimed_pts=claimed_frontiers,
+                        prefer_warehouse=True,
                     )
+                    if disc_pt is not None:
+                        claimed_frontiers.append(disc_pt)
+                        out[vid] = CandidateTask(
+                            task_id=f"discover_pending_berth_{vid}",
+                            kind="CO_OBS_BERTH",
+                            target_object_id=bid,
+                            goal_xy=disc_pt,
+                            allowed_roles=("truck",),
+                            exclusive_vehicle_id=vid,
+                        )
 
         return out
 
@@ -1070,6 +1196,7 @@ class TaskScheduler:
 
         if active_sig is not None:
             if active_sig.anchor is not None:
+                sprint_claimed_frontiers.append(active_sig.anchor)
                 candidates.append(
                     CandidateTask(
                         task_id=f"sig_active_{active_sig.object_id}",
@@ -1083,9 +1210,12 @@ class TaskScheduler:
                 )
             else:
                 sig_egos = [self.world.egos[v] for v in self.world.signal_car_ids if v in self.world.egos]
-                early_blind_sweep = self.world.task_state.verified_signal_count < max(
-                    1, self.world.task_state.total_signal_count - 1
+                sweep_cap = (
+                    max(1, self.world.task_state.total_signal_count - 1)
+                    if len(self.graph.lanes) >= 150
+                    else self.world.task_state.total_signal_count
                 )
+                early_blind_sweep = self.world.task_state.verified_signal_count < sweep_cap
                 sweep_trucks = scout_truck_pool if early_blind_sweep else []
                 explore_egos = (sig_egos + sweep_trucks) or list(self.world.egos.values())
                 for s_idx, s_ego in enumerate(explore_egos):
@@ -1112,6 +1242,7 @@ class TaskScheduler:
         sig_egos_all = [self.world.egos[v] for v in self.world.signal_car_ids if v in self.world.egos]
         for idx, usig in enumerate(upcoming_sigs[:2]):
             if usig.anchor is not None:
+                sprint_claimed_frontiers.append(usig.anchor)
                 candidates.append(
                     CandidateTask(
                         task_id=f"sig_pre_{usig.object_id}",
@@ -1125,9 +1256,12 @@ class TaskScheduler:
                 )
             elif active_sig is not None and active_sig.anchor is not None:
                 # 当前开放信号位置已知时，派其余空闲信号车 + 非预占位侦察卡车继续搜索未知信号 B/C！
-                early_pre_sweep = self.world.task_state.verified_signal_count < max(
-                    1, self.world.task_state.total_signal_count - 1
+                sweep_cap_u = (
+                    max(1, self.world.task_state.total_signal_count - 1)
+                    if len(self.graph.lanes) >= 150
+                    else self.world.task_state.total_signal_count
                 )
+                early_pre_sweep = self.world.task_state.verified_signal_count < sweep_cap_u
                 pre_trucks = scout_truck_pool if (early_pre_sweep and idx == 0) else []
                 for s_ego in sig_egos_all + pre_trucks:
                     is_t_pre = s_ego.role == "truck"
@@ -1152,28 +1286,51 @@ class TaskScheduler:
                         )
 
         if not scan_done:
-            rb_ego = next(( self.world.egos[v] for v in self.world.signal_car_ids if v in self.world.egos ), None)
-            rb_goal = self._safe_roadblock_scan_goal("signal", slot_idx=0, ego=rb_ego)
-            if rb_goal is not None:
-                # 三信号快齐备（>=2）或已齐备时提升路障预占位/扫描优先级，实现 C 确认完秒级接力 scan！
-                rb_bonus = 20.0 if self.world.task_state.all_signals_verified else (
-                    11.0 if self.world.task_state.verified_signal_count >= max(1, self.world.task_state.total_signal_count - 1) else 3.0
-                )
-                candidates.append(
-                    CandidateTask(
-                        task_id="scan_rb",
-                        kind="SCAN_RB",
-                        target_object_id=rb.object_id if rb is not None else "roadblock_pending",
-                        goal_xy=rb_goal,
-                        allowed_roles=info_roles,
-                        preferred_role="signal",
-                        priority_bonus_s=rb_bonus,
+            rb_bonus = 20.0 if self.world.task_state.all_signals_verified else (
+                16.5 if self.world.task_state.verified_signal_count >= max(1, self.world.task_state.total_signal_count - 1) else 3.0
+            )
+            if self.world.task_state.all_signals_verified and (rb is None or rb.anchor is None) and len(sig_egos_all) >= 2:
+                for s_idx, rb_ego in enumerate(sig_egos_all):
+                    rb_goal = self._safe_roadblock_scan_goal(
+                        "signal",
+                        slot_idx=s_idx,
+                        ego=rb_ego,
+                        claimed_pts=sprint_claimed_frontiers,
                     )
-                )
+                    if rb_goal is not None:
+                        sprint_claimed_frontiers.append(rb_goal)
+                        candidates.append(
+                            CandidateTask(
+                                task_id=f"scan_rb_{rb_ego.vehicle_id}",
+                                kind="SCAN_RB",
+                                target_object_id=rb.object_id if rb is not None else "roadblock_pending",
+                                goal_xy=rb_goal,
+                                allowed_roles=info_roles,
+                                preferred_role="signal",
+                                exclusive_vehicle_id=rb_ego.vehicle_id,
+                                priority_bonus_s=rb_bonus - s_idx * 1.0,
+                            )
+                        )
+            else:
+                rb_ego = next((self.world.egos[v] for v in self.world.signal_car_ids if v in self.world.egos), None)
+                rb_goal = self._safe_roadblock_scan_goal("signal", slot_idx=0, ego=rb_ego, claimed_pts=sprint_claimed_frontiers)
+                if rb_goal is not None:
+                    sprint_claimed_frontiers.append(rb_goal)
+                    candidates.append(
+                        CandidateTask(
+                            task_id="scan_rb",
+                            kind="SCAN_RB",
+                            target_object_id=rb.object_id if rb is not None else "roadblock_pending",
+                            goal_xy=rb_goal,
+                            allowed_roles=info_roles,
+                            preferred_role="signal",
+                            priority_bonus_s=rb_bonus,
+                        )
+                    )
 
-        # 必经点 O（300 分，无前置条件、全程有效！派空闲信号车经绕行线提前拿下，省去运输车绕弯耗时）
+        # 必经点 O（300 分：在三信号全部确认后与卡车过环岛完全并行执行，绝不抢占前期盲区信号关键路径！）
         cp_o = self.world.checkpoint_o
-        if cp_o is not None and (not cp_o.completed) and cp_o.anchor is not None:
+        if self.world.task_state.all_signals_verified and cp_o is not None and (not cp_o.completed) and cp_o.anchor is not None:
             candidates.append(
                 CandidateTask(
                     task_id="checkpoint_o",
@@ -1182,18 +1339,35 @@ class TaskScheduler:
                     goal_xy=cp_o.anchor,
                     allowed_roles=("signal", "truck"),
                     preferred_role="signal",
-                    priority_bonus_s=14.0,
+                    priority_bonus_s=18.0,
                 )
             )
 
-        # D / E 双泊位外围协同补观测任务：保留双槽位冗余同时按可达信号车位姿锚定顺向驻点，杜绝单车被占饥饿与跨双黄线绕城！
+        # D / E 双泊位外围协同补观测任务：仅在关键盲区前置信息（未知信号/未知路障）已探明后才驻点协观，严禁在盲扫阶段原地挂机浪费信号车运力！
+        has_blind_critical_info = (
+            (active_sig is not None and active_sig.anchor is None)
+            or any((not u.verified) and u.anchor is None for u in upcoming_sigs)
+            or (self.world.task_state.all_signals_verified and (not scan_done) and (rb is None or rb.anchor is None))
+        )
         busy_truck_lanes = self._active_truck_lane_ids()
         allocated_obs_pts: list[Point2D] = []
-        for bid, berth in self.world.berths.items():
+        used_ref_sigs: set[str] = set()
+        n_unexact_berths = sum(
+            1 for b in self.world.berths.values() if not b.is_delivered and not b.is_exact
+        )
+        one_sig_per_berth = (
+            len(self.world.truck_ids) >= 2
+            and len(sig_egos_all) >= 2
+            and n_unexact_berths >= len(sig_egos_all)
+        )
+        allow_co_obs = (
+            self.world.task_state.all_signals_verified or len(sig_egos_all) >= 3
+        ) and (not has_blind_critical_info)
+        for bid, berth in (list(self.world.berths.items()) if allow_co_obs else []):
             if berth.is_delivered or berth.is_exact:
                 continue
             bonus = 16.0 if self.world.task_state.all_signals_verified else 4.0
-            n_slots = min(2, max(1, len(sig_egos_all)))
+            n_slots = 1 if one_sig_per_berth else min(2, max(1, len(sig_egos_all)))
             if berth.anchor is None:
                 for slot_idx in range(n_slots):
                     s_ego = sig_egos_all[slot_idx % len(sig_egos_all)] if sig_egos_all else None
@@ -1222,19 +1396,31 @@ class TaskScheduler:
                         )
                     )
             else:
-                ranked_sigs = sorted(
-                    sig_egos_all,
-                    key=lambda s: self.graph.estimate_eta(
+                avail_sigs = [s for s in sig_egos_all if s.vehicle_id not in used_ref_sigs] or list(sig_egos_all)
+                sig_goal_pairs: list[tuple[float, EgoKinematicState, Point2D]] = []
+                for s_cand in avail_sigs:
+                    g_cand = self._safe_berth_co_observe_goal(
                         "signal",
-                        s.center_xy,
-                        s.pose.yaw,
                         berth.anchor,
+                        avoid_points=allocated_obs_pts,
+                        avoid_lane_ids=busy_truck_lanes,
+                        ego=s_cand,
+                    )
+                    eta_cand = self.graph.estimate_eta(
+                        "signal",
+                        s_cand.center_xy,
+                        s_cand.pose.yaw,
+                        g_cand,
                         blocked_roads=self.matrices.effective_blocked_roads,
                         blocked_lanes=self.matrices.effective_blocked_lanes,
-                    ),
-                )
+                    )
+                    sig_goal_pairs.append((eta_cand, s_cand, g_cand))
+                sig_goal_pairs.sort(key=lambda item: item[0])
+                ranked_sigs = [item[1] for item in sig_goal_pairs]
                 for slot_idx in range(n_slots):
                     ref_sig = ranked_sigs[slot_idx % len(ranked_sigs)] if ranked_sigs else None
+                    if ref_sig is not None:
+                        used_ref_sigs.add(ref_sig.vehicle_id)
                     obs_goal = self._safe_berth_co_observe_goal(
                         "signal",
                         berth.anchor,
@@ -1255,7 +1441,7 @@ class TaskScheduler:
                         )
                     )
 
-        if len(self.world.berths) < max(1, self.world.expected_berth_count):
+        if allow_co_obs and len(self.world.berths) < max(1, self.world.expected_berth_count):
             for slot_idx, s_ego in enumerate(sig_egos_all[:2]):
                 disc_pt = self._next_frontier_patrol_goal(
                     s_ego,
@@ -1551,9 +1737,19 @@ class TaskScheduler:
             if not rids or rids[-1] != rid:
                 rids.append(rid)
 
+        last_has_open_out = any(
+            (not e.is_lane_change)
+            and self.graph.lanes[e.target_lane_id].road_id not in b_roads
+            and e.target_lane_id not in b_lanes
+            and not (forbid_mutex and (e.crosses_central_mutex or self.graph.lanes[e.target_lane_id].touches_central_mutex))
+            for e in self.graph.adj.get(lids[-1], ())
+            if e.target_lane_id in self.graph.lanes
+        )
         dead_stop: float | None = None
         if len(lids) == 1:
             dead_stop = max(0.0, cur_ln.length_m - pr.s - 2.8)
+        elif len(self.graph.lanes) >= 150 and (not last_has_open_out and s_tab[-1] <= 34.0):
+            dead_stop = max(0.0, s_tab[-1] - 2.8)
 
         return (
             RoutePlan(
@@ -1578,8 +1774,8 @@ class TaskScheduler:
     ) -> VehicleDirective:
         vid = ego.vehicle_id
 
-        # 1) 无任务空闲车或已交付完毕卡车：原地/就近安全驻停挂 P 挡，绝不乱逛抢道
-        if task is None or vid in self.world.delivered_berth_by_truck:
+        # 1) 无任务空闲车或已交付完毕且无兜底必经点任务的卡车：原地/就近安全驻停挂 P 挡，绝不乱逛抢道
+        if task is None or (vid in self.world.delivered_berth_by_truck and task.kind != "CHECKPOINT_O"):
             return VehicleDirective(
                 vehicle_id=vid,
                 task_kind="IDLE_PARK",
@@ -1764,10 +1960,89 @@ class TaskScheduler:
         rem_path_m = max(0.0, s_tab[-1] - ego_proj.s) + tail_rem_m
 
         v_target = corridor.recommended_speed_mps
+        if (
+            len(self.graph.lanes) >= 150
+            and not (corridor.in_narrow_zone or corridor.approaching_narrow_zone)
+            and not corridor.requires_hold
+        ):
+            if (not ego.profile.is_truck) and v_target >= self.cfg.cruise_speed_signal_mps - 0.05:
+                # 仅提高干线直道最高巡航速度至 13.2m/s (47.5km/h<<60km/h)，弯道曲率限速完全保持 0 压线标定！
+                v_target = min(13.20, ego.profile.max_speed_mps, self.cfg.hard_speed_ceiling_mps)
+            elif ego.profile.is_truck and v_target >= self.cfg.cruise_speed_truck_mps - 0.05:
+                v_target = min(11.40, ego.profile.max_speed_mps, self.cfg.hard_speed_ceiling_mps)
         mode = "TRACK"
         stop_dist: float | None = None
         reasons: list[str] = [task.kind, corridor.reason]
         if is_glide_fallback:
+            # 若车辆刚在 522 道路封闭口短断头通道链 (如 Lane 416->177 面向封闭路 157 扫码完毕) 内正向无出口，严格沿断头直道轴线直线倒退脱出至开放广场
+            if len(self.graph.lanes) >= 150 and glide_dead_end_stop_m is not None and route.lane_ids:
+                if (
+                    task.kind == "CHECKPOINT_O"
+                    and dist(ego.center_xy[0], ego.center_xy[1], task.goal_xy[0], task.goal_xy[1])
+                    <= self.cfg.checkpoint_o_radius_m
+                ):
+                    return VehicleDirective(
+                        vehicle_id=vid,
+                        task_kind=task.kind,
+                        target_object_id=task.target_object_id,
+                        mode="HOLD",
+                        path=[ego.center_xy],
+                        s_table=[0.0],
+                        target_speed_mps=0.0,
+                        stop_dist_m=0.0,
+                        gear=3 if abs(ego.speed_mps) < 0.08 else 2,
+                        reason=f"{task.kind}|checkpoint_o_reverse_hold",
+                    )
+                tail_ln = self.graph.lanes.get(route.lane_ids[-1])
+                if tail_ln is not None and route.total_length_m <= 36.0 and len(tail_ln.centerline) >= 2:
+                    pr_tail = project_onto_path(tail_ln.centerline, tail_ln.s_table, ego.center_xy[0], ego.center_xy[1])
+                    yaw_misalign = abs(wrap_pi(ego.pose.yaw - tail_ln.start_yaw))
+                    # 若刚从路口右转/左转弯弧切入断头道尚未拉直车身 (偏角 >7.5° 或偏离中心 >0.32m) 且前方仍有 >=3.6m 余量，先前进拉直居中再直线倒退，根除斜车身倒车前悬扫实线！
+                    if (yaw_misalign > math.radians(7.5) or abs(pr_tail.lat_err) > 0.32) and (tail_ln.length_m - pr_tail.s) >= 3.6:
+                        fwd_pts = resample_polyline(tail_ln.centerline, step=0.50)
+                        fwd_s = cumulative_arc_lengths(fwd_pts)
+                        rem_align = max(0.8, tail_ln.length_m - pr_tail.s - 2.4)
+                        return VehicleDirective(
+                            vehicle_id=vid,
+                            task_kind=task.kind,
+                            target_object_id=task.target_object_id,
+                            mode="STOP",
+                            path=fwd_pts,
+                            s_table=fwd_s,
+                            target_speed_mps=1.45,
+                            speed_ceiling_mps=self.cfg.hard_speed_ceiling_mps,
+                            stop_dist_m=rem_align,
+                            gear=1,
+                            in_narrow_corridor=True,
+                            docking_ready=False,
+                            reason=f"{task.kind}|dead_end_pre_reverse_align",
+                        )
+                    p_end = tail_ln.centerline[-1]
+                    p_beg = tail_ln.centerline[0]
+                    ax_yaw = tail_ln.start_yaw
+                    ext_pt = (
+                        p_beg[0] - math.cos(ax_yaw) * 11.5,
+                        p_beg[1] - math.sin(ax_yaw) * 11.5,
+                    )
+                    rev_raw = [p_end, p_beg, ext_pt]
+                    rev_pts = resample_polyline(rev_raw, step=0.50)
+                    rev_s = cumulative_arc_lengths(rev_pts)
+                    if len(rev_pts) >= 2 and rev_s and rev_s[-1] >= 2.0:
+                        return VehicleDirective(
+                            vehicle_id=vid,
+                            task_kind=task.kind,
+                            target_object_id=task.target_object_id,
+                            mode="REVERSE",
+                            path=rev_pts,
+                            s_table=rev_s,
+                            target_speed_mps=1.40,
+                            speed_ceiling_mps=self.cfg.hard_speed_ceiling_mps,
+                            stop_dist_m=None,
+                            gear=2,
+                            in_narrow_corridor=False,
+                            docking_ready=False,
+                            reason=f"{task.kind}|dead_end_pocket_reverse",
+                        )
             v_target = min(v_target, 3.20)
             reasons.append("glide_replan")
             if glide_dead_end_stop_m is not None:
@@ -1780,12 +2055,39 @@ class TaskScheduler:
             mode = "STOP"
             v_target = 0.0
             stop_dist = corridor.hold_dist_m if corridor.hold_dist_m is not None else 0.0
+            # 若静态路障彻底封死当前单车道 (blocked_lane_hold) 持续 >= 1.8s，自动将该受阻车道写入动态封锁集并解锁重规划绕行！
+            if "blocked_lane_hold:" in corridor.reason and active_lane_ids:
+                blk_lid = active_lane_ids[0]
+                for lid_c in active_lane_ids[:3]:
+                    ln_c = self.graph.lanes.get(lid_c)
+                    if ln_c is not None and any(
+                        ob.is_static and dist(ob.x, ob.y, ln_c.centerline[len(ln_c.centerline) // 2][0], ln_c.centerline[len(ln_c.centerline) // 2][1]) <= ln_c.length_m * 0.6 + 6.0
+                        for ob in self.world.obstacles.values()
+                    ):
+                        blk_lid = lid_c
+                        break
+                prev_blk = self._static_block_since_by_vid.get(vid)
+                if prev_blk is None or prev_blk[0] != blk_lid:
+                    self._static_block_since_by_vid[vid] = (blk_lid, self.world.sim_time_s)
+                elif (self.world.sim_time_s - prev_blk[1]) >= 1.8 and abs(ego.speed_mps) <= 0.35:
+                    self.world.blocked_lane_ids.add(blk_lid)
+                    self._locked_routes.pop(vid, None)
+                    for k_lock in [k for k in self._locked_frontier_by_vid if k[0] == vid]:
+                        self._locked_frontier_by_vid.pop(k_lock, None)
+        else:
+            self._static_block_since_by_vid.pop(vid, None)
 
-        # 5) 环岛限速与进岛让行时机窗
-        in_roundabout = any(
-            (lid in self.graph.lanes and self.graph.lanes[lid].is_roundabout)
-            for lid in active_lane_ids[:2]
-        )
+        # 5) 环岛限速与进岛让行时机窗（仅在已进入环岛或距环岛入口 <= 16m 时才切换环岛限速，避免上游 145m 长直道全程低速）
+        in_roundabout = False
+        if active_lane_ids:
+            l0 = self.graph.lanes.get(active_lane_ids[0])
+            if l0 is not None and l0.is_roundabout:
+                in_roundabout = True
+            elif len(active_lane_ids) >= 2 and l0 is not None:
+                l1 = self.graph.lanes.get(active_lane_ids[1])
+                if l1 is not None and l1.is_roundabout:
+                    pr_l0 = project_onto_path(l0.centerline, l0.s_table, ego.center_xy[0], ego.center_xy[1])
+                    in_roundabout = (l0.length_m - pr_l0.s) <= 16.0
         if in_roundabout:
             v_target = min(v_target, self.cfg.roundabout_speed_mps)
         yield_rb, rb_stop_d = self.matrices.check_roundabout_entry_yield(ego, self.world, active_lane_ids)
@@ -2090,6 +2392,9 @@ class TaskScheduler:
         task: CandidateTask,
         rem_path_m: float,
     ) -> tuple[float | None, float, str]:
+        if any(tag in task.task_id for tag in ("explore_", "pre_explore_", "discover_")):
+            # 盲区前沿飞掠巡检点并非真实停靠交互目标：保持巡航速度平顺掠过并无缝切换下一前沿点，杜绝 60+ 巡检点逐个刹停！
+            return (None, self.cfg.hard_speed_ceiling_mps, "TRACK")
         d_goal = dist(ego.center_xy[0], ego.center_xy[1], task.goal_xy[0], task.goal_xy[1])
         d_eff = min(rem_path_m, d_goal) if rem_path_m > 0.5 else d_goal
 
@@ -2139,7 +2444,7 @@ class TaskScheduler:
                     return (stop_d, math.sqrt(2.0 * 1.50 * stop_d), "STOP")
 
         elif task.kind == "BERTH_DELIVER":
-            # 若泊位尚未收敛至精确等级，卡车在粗定位外围 14m 平稳降速待命，等双车观测一解锁立刻进坪入位
+            # 若泊位尚未收敛至精确等级，卡车在粗定位外围 14m 平稳降速待命；已精确解锁则在 34m 外提前平顺减速衔接 AdaptiveBerthDocker，杜绝干线高速冲过泊位！
             berth = self.world.berths.get(task.target_object_id)
             if berth is not None and not berth.is_exact:
                 if d_goal <= 14.0:
@@ -2147,6 +2452,10 @@ class TaskScheduler:
                 if d_eff <= 28.0:
                     stop_d = max(0.0, d_eff - 13.0)
                     return (stop_d, math.sqrt(2.0 * 1.45 * stop_d), "STOP")
+            elif len(self.graph.lanes) >= 150 and berth is not None and berth.is_exact and d_eff <= 34.0:
+                stop_d = max(0.0, rem_path_m - 0.15) if rem_path_m > 0.2 else max(0.0, d_goal - 0.15)
+                v_env = max(1.65, math.sqrt(2.0 * 1.75 * stop_d)) if stop_d > 0.8 else math.sqrt(2.0 * 1.45 * stop_d)
+                return (stop_d, v_env, "STOP")
 
         return (None, self.cfg.hard_speed_ceiling_mps, "TRACK")
 

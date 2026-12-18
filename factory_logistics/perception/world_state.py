@@ -136,6 +136,7 @@ class BerthTarget:
     yaw: float | None = None
     uncertainty_region: list[Point2D] = field(default_factory=list)
     delivered_by: str = ""
+    auto_exact_without_obs: bool = False
     # vehicle_id -> (observation_token, observed_at_seconds)
     fresh_tokens: dict[str, tuple[str, float]] = field(default_factory=dict)
 
@@ -143,6 +144,8 @@ class BerthTarget:
     def is_exact(self) -> bool:
         lvl = self.information_level.lower()
         if lvl in ("exact", "precise", "lv3", "unlocked", "public", "confirmed"):
+            return True
+        if self.auto_exact_without_obs and self.position is not None:
             return True
         if self.required_observations > 0 and self.valid_observations >= self.required_observations and self.position is not None:
             return True
@@ -236,6 +239,10 @@ class FleetWorldModel:
 
         self._init_profiles_and_static()
         self._init_targets_from_task()
+
+    @property
+    def requires_berth_observation_report(self) -> bool:
+        return (not self.task_def.allowed_actions) or ("report_observation" in self.task_def.allowed_actions)
 
     @property
     def truck_ids(self) -> list[str]:
@@ -396,15 +403,17 @@ class FleetWorldModel:
                     closed_lane_ids=list(sh.lane_ids),
                 )
             elif kind == "berth":
+                no_obs_req = not self.requires_berth_observation_report
                 self.berths[sh.object_id] = BerthTarget(
                     object_id=sh.object_id,
                     information_level=sh.information_level,
                     information_level_index=sh.information_level_index,
                     valid_observations=sh.valid_observations,
-                    required_observations=sh.required_observations,
+                    required_observations=0 if no_obs_req else sh.required_observations,
                     position=sh.position,
                     yaw=sh.yaw,
                     uncertainty_region=list(sh.uncertainty_region),
+                    auto_exact_without_obs=no_obs_req,
                 )
             elif kind == "checkpoint":
                 self.checkpoint_o = CheckpointTarget(
@@ -430,7 +439,12 @@ class FleetWorldModel:
             elif any(k in ot for k in ("berth", "deliver", "park", "destination", "unload")):
                 berth_obj_count += 1
                 if has_explicit_oid and oid not in self.berths:
-                    self.berths[oid] = BerthTarget(object_id=oid)
+                    no_obs_req = not self.requires_berth_observation_report
+                    self.berths[oid] = BerthTarget(
+                        object_id=oid,
+                        required_observations=0 if no_obs_req else 2,
+                        auto_exact_without_obs=no_obs_req,
+                    )
             elif ("checkpoint" in ot or "must_pass" in ot or oid.upper() == "O") and self.checkpoint_o is None:
                 if has_explicit_oid or oid.upper() == "O":
                     self.checkpoint_o = CheckpointTarget(object_id=oid)
@@ -664,17 +678,30 @@ class FleetWorldModel:
             if rb_scanned_flag or sh.state.lower() in ("scanned", "blocked", "completed", "done") or sh.road_ids:
                 self.roadblock.scanned = True
         elif kind == "berth":
+            no_obs_req = not self.requires_berth_observation_report
             berth = self.berths.get(sh.object_id)
             if berth is None:
-                berth = BerthTarget(object_id=sh.object_id)
+                berth = BerthTarget(
+                    object_id=sh.object_id,
+                    required_observations=0 if no_obs_req else 2,
+                    auto_exact_without_obs=no_obs_req,
+                )
                 self.berths[sh.object_id] = berth
+            elif no_obs_req:
+                berth.auto_exact_without_obs = True
+                if sh.required_observations <= 0:
+                    berth.required_observations = 0
             if sh.information_level:
                 berth.information_level = sh.information_level
+            elif sh.state.lower() in ("unlocked", "exact", "precise", "public", "confirmed"):
+                berth.information_level = "lv3"
             if sh.information_level_index > berth.information_level_index or not berth.position:
                 berth.information_level_index = max(berth.information_level_index, sh.information_level_index)
             berth.valid_observations = max(berth.valid_observations, sh.valid_observations)
             if sh.required_observations > 0:
                 berth.required_observations = sh.required_observations
+                if sh.required_observations >= 1:
+                    berth.auto_exact_without_obs = False
             if sh.position is not None:
                 berth.position = sh.position
             if sh.yaw is not None:
@@ -791,14 +818,27 @@ class FleetWorldModel:
                 if oid in self.berths or any(k in ot for k in ("berth", "destination", "dock", "bay", "slot")):
                     if vobj.numeric_id > 0:
                         self.ignored_obstacle_ids.add(str(vobj.numeric_id))
+                    no_obs_req = not self.requires_berth_observation_report
                     berth = self.berths.get(oid)
                     if berth is None:
-                        berth = BerthTarget(object_id=oid)
+                        berth = BerthTarget(
+                            object_id=oid,
+                            required_observations=0 if no_obs_req else 2,
+                            auto_exact_without_obs=no_obs_req,
+                        )
                         self.berths[oid] = berth
-                    if vobj.position is not None and berth.is_exact:
+                    elif no_obs_req and berth.required_observations <= 0:
+                        berth.auto_exact_without_obs = True
+                    if vobj.state.lower() in ("unlocked", "exact", "precise", "lv3", "public", "confirmed"):
+                        berth.information_level = "lv3"
+                    if vobj.position is not None and (berth.is_exact or no_obs_req):
                         berth.position = vobj.position
                     elif vobj.position is not None and berth.position is None:
                         berth.position = vobj.position
+                    if vobj.yaw is not None and abs(vobj.yaw) > 1e-9 and (berth.yaw is None or berth.is_exact or no_obs_req):
+                        berth.yaw = vobj.yaw
+                    elif vobj.yaw is not None and berth.yaw is None:
+                        berth.yaw = vobj.yaw
                     if vobj.uncertainty_region:
                         berth.uncertainty_region = list(vobj.uncertainty_region)
                     if vobj.observation_token:

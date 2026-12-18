@@ -856,6 +856,93 @@ class TestProtocolAndSafetyShield(unittest.TestCase):
             self.assertEqual(dirs["el_mwrixnrn1acyo"].task_kind, "SCAN_RB")
             self.assertGreater(dirs["el_mwrixnrn1acyo"].path[-1][1], -270.0)
 
+    def test_multi_format_signal_hint_extraction_v1_berth_auto_exact_and_unwedge(self) -> None:
+        """验证实测 v1 多格式铭牌密钥提取、无 report_observation 场景泊位即刻解锁及底层 L4 物理顶死倒车脱困。"""
+        from factory_logistics.config import LogisticsConfig, VehicleProfile
+        from factory_logistics.control.vehicle_controller import SingleVehicleController
+        from factory_logistics.perception.world_state import EgoKinematicState, FleetWorldModel
+        from factory_logistics.planning.road_graph import RoleIsolatedRoadGraph
+        from factory_logistics.protocol.models import (
+            NormalizedObservation,
+            NormalizedStaticData,
+            NormalizedTaskDefinition,
+            NormalizedTaskState,
+            NormalizedVehicleState,
+        )
+        from factory_logistics.scheduler.interaction_fsm import extract_key_candidates_from_hint
+        from factory_logistics.scheduler.task_scheduler import VehicleDirective
+
+        # 1) 多格式铭牌字符串候选提取：中文冒号句号、英文单引号、JSON 载荷
+        c_cn = extract_key_candidates_from_hint("铭牌验证码：SIG-A-982。")
+        self.assertIn("SIG-A-982", c_cn)
+        c_en = extract_key_candidates_from_hint("Signal key is 'KEY_77B'.")
+        self.assertIn("KEY_77B", c_en)
+        c_js = extract_key_candidates_from_hint('{"signal_id": "A", "key": "K-109"}')
+        self.assertEqual(c_js[0], "K-109")
+
+        # 2) v1 allowed_actions 不含 report_observation 时，发现泊位即刻升级为 is_exact=True
+        cfg = LogisticsConfig()
+        tdef = NormalizedTaskDefinition.from_raw(
+            {
+                "scenario_id": "v1_no_rep_obs",
+                "allowed_actions": ["submit_key", "scan_roadblock", "request_entry", "release", "deliver"],
+                "vehicles": [{"vehicle_id": "trk_1", "display_name": "运输车1", "role": "truck"}],
+                "shared_task_objects": [],
+            }
+        )
+        sdata = NormalizedStaticData.from_raw(
+            {
+                "coordinate_system": "left_handed_unity",
+                "roads": [
+                    {
+                        "id": "r0",
+                        "driving_type": 1,
+                        "lanes": [{"id": "l0", "width": 3.5, "path_points": [{"x": 0.0, "y": 0.0}, {"x": 40.0, "y": 0.0}]}],
+                    }
+                ],
+                "vehicles": [{"vehicle_id": "trk_1", "display_name": "运输车1", "role": "truck"}],
+            }
+        )
+        world = FleetWorldModel(tdef, sdata, cfg)
+        self.assertFalse(world.requires_berth_observation_report)
+        obs = NormalizedObservation.from_raw(
+            {
+                "vehicle_id": "trk_1",
+                "visible_objects": [
+                    {"object_id": "berth_v1", "object_type": "destination", "state": "coarse", "position": [32.0, 0.0]}
+                ],
+            }
+        )
+        vs = [NormalizedVehicleState.from_raw({"vehicle_id": "trk_1", "pose": {"pos_x": 5.0, "pos_y": 0.0, "ori_z": 0.0}, "speed_mps": 0.0})]
+        world.update(1.0, 0.1, vs, NormalizedTaskState(), {"trk_1": obs})
+        self.assertIn("berth_v1", world.berths)
+        self.assertTrue(world.berths["berth_v1"].is_exact)
+
+        # 3) L4 物理顶死检测：TRACK 前进给油持续 >= 2.3s 仍零车速时自动切入 gear=2 直线倒车脱困
+        graph = RoleIsolatedRoadGraph(sdata, cfg)
+        prof = VehicleProfile(vehicle_id="trk_1", role="truck")
+        ctrl = SingleVehicleController(prof, cfg, steer_sign=-1.0)
+        ego = world.egos["trk_1"]
+        d_track = VehicleDirective(
+            vehicle_id="trk_1",
+            task_kind="SIGNAL_ACTIVE",
+            target_object_id="sig_1",
+            mode="TRACK",
+            path=[(0.0, 0.0), (20.0, 0.0), (40.0, 0.0)],
+            s_table=[0.0, 20.0, 40.0],
+            target_speed_mps=6.0,
+            speed_ceiling_mps=12.0,
+            stop_dist_m=None,
+            gear=1,
+        )
+        triggered_rev = False
+        for _ in range(30):
+            cmd = ctrl.compute_control(ego, d_track, graph, 0.10)
+            if cmd.gear == 2 and "unwedge_reverse" in cmd.reason:
+                triggered_rev = True
+                break
+        self.assertTrue(triggered_rev, "连续 3.0s 顶死零车速未触发 L4 倒车脱困")
+
 
 if __name__ == "__main__":
     unittest.main()

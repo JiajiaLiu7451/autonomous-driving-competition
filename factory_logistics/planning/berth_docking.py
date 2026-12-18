@@ -101,9 +101,14 @@ class AdaptiveBerthDocker:
         lon_rem = dx_b * ax_x + dy_b * ax_y
         lat_rem = -ax_y * dx_b + ax_x * dy_b
 
-        # 满足 3 m 交付半径内的严苛停稳阈值（中心 <= 0.72m，或纵向已到泊位轴线且中心 <= 1.55m 避免长卡车末段急打方向甩尾压边线）
+        # 满足 3 m 交付半径内的严苛停稳阈值（中心 <= 0.72m，或纵向已到泊位轴线/已停稳对正且中心 <= 1.38m 避免长卡车末段急打方向甩尾压边线）
         tol_m = self.cfg.berth_primary_target_tol_m if sess.adjust_attempts == 0 else self.cfg.berth_deliver_radius_m
-        reached_spot = (d_center <= tol_m) or (abs(lon_rem) <= 0.55 and d_center <= 1.55)
+        is_nearly_stopped = abs(ego.speed_mps) <= 0.08
+        reached_spot = (
+            (d_center <= tol_m)
+            or (abs(lon_rem) <= 0.55 and d_center <= 1.55)
+            or (is_nearly_stopped and d_center <= 1.38 and abs(lat_rem) <= 0.75 and yaw_err <= math.radians(15.0))
+        )
         heading_ok = (berth.yaw is None) or (yaw_err <= math.radians(22.0)) or (sess.adjust_attempts >= 2)
         if sess.phase != "TRIGGER_REVERSE" and sess.phase != "REVERSE_PULLOUT":
             if reached_spot and heading_ok:
@@ -120,13 +125,14 @@ class AdaptiveBerthDocker:
                     reason=f"dock_hold(d={d_center:.2f}m,stopped={is_stopped})",
                 )
 
-        # 检查是否需要启动单次倒车修姿（如顺向进近角度过陡且距离太近无法一把拉正，或刚被 deliver 拒绝）
+        # 检查是否需要启动单次倒车修姿（顺向进近角度过陡、已滑过泊位轴线 >1.38m 无法前进回位、或刚被 deliver 拒绝）
         need_reverse = sess.phase == "TRIGGER_REVERSE" or (
             sess.phase == "FORWARD_DOCK"
             and sess.adjust_attempts < 2
-            and d_center < 4.2
-            and berth.yaw is not None
-            and yaw_err > math.radians(38.0)
+            and (
+                (d_center < 4.2 and berth.yaw is not None and yaw_err > math.radians(38.0))
+                or (lon_rem < -1.38 and is_nearly_stopped)
+            )
         )
         if need_reverse:
             pull_dist = 5.6

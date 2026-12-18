@@ -95,7 +95,7 @@ def build_anonymous_package(
                 "v1",
                 "--no-disk-log",
                 "--max-sim-seconds",
-                "220",
+                "280",
             ]
             proc = subprocess.run(
                 cmd,

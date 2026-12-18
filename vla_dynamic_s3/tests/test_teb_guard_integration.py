@@ -81,7 +81,7 @@ class TestTebGuardIntegration(unittest.TestCase):
                 break
         self.assertEqual(t.state, "RECOVER_BACK")
         self.assertGreaterEqual(t._recover_target_back_m, 1.0)
-        self.assertEqual(t._recover_steer_side, 0.0)
+        self.assertIn(t._recover_steer_side, (-1.0, 0.0, 1.0))
 
     def test_hold_and_reverse_cmds_pass_through_untouched(self) -> None:
         t = _make_t23([])
@@ -277,7 +277,7 @@ class TestTebGuardIntegration(unittest.TestCase):
         t.state = "PETAL_CLOSEUP"
 
         self.assertTrue(t._teb_try_reverse(_obs(15.0, 35.0, 0.5 * math.pi, 0.0, 120.0), [], 1800, "静态障碍死锁", urgent=False))
-        self.assertLessEqual(t._recover_target_back_m, 1.75)
+        self.assertLessEqual(t._recover_target_back_m, 3.0)
         self.assertEqual(t._petal_target_rev_cnt[10], 1)
         self.assertEqual(t._active_closeup_id, 10)
 
@@ -388,6 +388,193 @@ class TestTebGuardIntegration(unittest.TestCase):
         self.assertIsNotNone(last_cmd)
         assert last_cmd is not None
         self.assertEqual(last_cmd.reason, "22s3_teb_unjam")
+
+    def test_teb_compacts_isotropic_astar_boxes_to_pass_5m_corridor(self) -> None:
+        """去重预膨胀：两条 4.4m×4.4m 的 VIS_CAR 与 2.6m×2.6m 水马按 5.5m 间距排开时，TEB 不得双重膨胀误封通道。"""
+        t = _make_t23([])
+        pts = resample_polyline([(0.0, 0.0), (22.0, 0.0)], step=0.5)
+        t._patrol_path = pts
+        t._patrol_s = cumulative_arc_lengths(pts)
+        t._patrol_hint = 0
+        t._snap_static_obs = [
+            StaticBox2D("c_top", "c_top", "VIS_CAR", 10.0, 2.75, 0.0, 0.0, 4.4, 4.4),
+            StaticBox2D("c_bot", "c_bot", "VIS_CAR", 10.0, -2.75, 0.0, 0.0, 4.4, 4.4),
+            StaticBox2D("h_top", "h_top", "VIS_HAZARD", 15.0, 2.0, 0.0, 0.0, 2.6, 2.6),
+            StaticBox2D("h_bot", "h_bot", "VIS_HAZARD", 15.0, -2.0, 0.0, 0.0, 2.6, 2.6),
+        ]
+        cmd_in = PlanCmd(mode="TRACK", target_speed=2.2, lookahead=(6.0, 0.0), gear=1, reason="23s3_sanctuary_sweep")
+        out = t._apply_stage3_avoidance(_obs(2.0, 0.0, 0.0, 1.5, 30.0), cmd_in, 0.067, 450)
+        self.assertEqual(out.mode, "TRACK")
+        self.assertIsNotNone(t._teb_last)
+        assert t._teb_last is not None
+        self.assertEqual(t._teb_last.mode, "track")
+        self.assertFalse(t._teb_last.blocked_forward_motion)
+
+    def test_hub_ring_block_far_from_petal_target_advances_ring_without_skipping_target(self) -> None:
+        """复现 213544/214113：自车在内环 (7.1, 6.5) 赶路受阻且距西南目标 #6 (>28m) 尚远时，连续 2 次倒车不得误杀 #6。"""
+        fz = StaticBox2D("fz", "fz", "FUNCTION_ZONE", 0.0, 0.0, 0.0, 0.0, 50.0, 50.0)
+        t = _make_t23([])
+        t._ring_hlhw = (7.6, 7.6)
+        ring_pts, ring_s = build_flow_aligned_bezier_sanctuary_ring(
+            7.1, 6.5, -0.5 * math.pi, fz, hl_ring=7.6, hw_ring=7.6, flow_sense=-1, corner_cut_m=4.6
+        )
+        t._sanctuary_path = ring_pts
+        t._sanctuary_s = ring_s
+        t._sanctuary_hint = 0
+        t._snap_done_ids = set()
+        t._snap_confirmed_xys = []
+        t._snap_track_xy = {6: (-9.1, -17.1)}
+        t._closeup_queue = []
+        t._closeup_visited = {6}
+        t._active_closeup_id = 6
+        t._petal_active = False
+        t._rear_clr_m = 6.0
+        t._front_clr_m = 1.2
+        t._front_blocker_xy = (7.1, 4.0)
+        t._flow_sense = -1
+        t.state = "PETAL_CLOSEUP"
+
+        self.assertTrue(t._teb_try_reverse(_obs(7.1, 6.5, -0.5 * math.pi, 0.0, 90.0), [], 1350, "静态障碍死锁", urgent=False))
+        self.assertEqual(t._active_closeup_id, 6)
+        self.assertNotIn(6, t._petal_target_rev_cnt)
+
+        t.state = "PETAL_CLOSEUP"
+        self.assertTrue(t._teb_try_reverse(_obs(7.1, 6.5, -0.5 * math.pi, 0.0, 96.0), [], 1440, "静态障碍死锁", urgent=False))
+        self.assertEqual(t._active_closeup_id, 6)
+        self.assertNotIn(6, t._petal_target_rev_cnt)
+        self.assertEqual(t._sanctuary_hint, 16 % len(ring_pts))
+
+    def test_23_hub_cruise_never_swerves_outward_onto_x11_npc_rail(self) -> None:
+        """复现 214637：2.3(三) 东侧内环 (7.6, 8.0) 南下遇到水马阻挡时，TEB 只能向中心内侧绕行，严禁外摆驶上 x≈10.7m NPC 轨道。"""
+        t = _make_t23([])
+        t._ring_hlhw = (7.6, 7.6)
+        ring_pts = resample_polyline([(7.6, 10.0), (7.6, -10.0)], step=0.5)
+        t._patrol_path = ring_pts
+        t._patrol_s = cumulative_arc_lengths(ring_pts)
+        t._patrol_hint = 0
+        t._snap_static_obs = [StaticBox2D("hz1", "barrier", "VIS_HAZARD", 7.6, 1.5, 0.0, 0.0, 2.6, 2.6)]
+        t.state = "PATROL_SWEEP"
+        obs = _obs(7.6, 8.0, -0.5 * math.pi, 1.8, 50.0)
+        cmd_in = PlanCmd(mode="TRACK", target_speed=2.2, lookahead=(7.6, 2.0), gear=1, reason="23s3_sanctuary_sweep")
+        out = t._apply_stage3_avoidance(obs, cmd_in, 0.067, 750)
+        self.assertEqual(out.mode, "TRACK")
+        self.assertIsNotNone(t._teb_last)
+        assert t._teb_last is not None
+        self.assertEqual(t._teb_last.mode, "track")
+        self.assertLessEqual(t._teb_last.lat_target, -1.4)
+        self.assertLess(max(px for px, _ in t._teb_last.path), 8.5)
+        inside_fn = t._teb_inside_fn(obs)
+        self.assertIsNotNone(inside_fn)
+        assert inside_fn is not None
+        self.assertGreater(inside_fn(10.5, 1.5), 0.5)
+
+    def test_fast_live_ocr_bounds_passes_and_close_releases_engine(self) -> None:
+        """轻量实时模式单车最多执行 <=3 次 OCR 推理，且 close() 安全清零引擎会话。"""
+        import threading
+        import numpy as np
+        from vla_scenarios.core.ocr_engine import OfflineOCREngine
+
+        eng = OfflineOCREngine.__new__(OfflineOCREngine)
+        eng._infer_lock = threading.Lock()
+        eng._engine_legacy = None
+        eng._use_cuda_requested = True
+        calls = {"n": 0}
+
+        def _count_run(img, *, min_conf=0.45):
+            calls["n"] += 1
+            return []
+
+        eng.run = _count_run  # type: ignore[method-assign]
+        img = np.zeros((160, 220, 3), dtype=np.uint8)
+
+        calls["n"] = 0
+        eng.read_vehicle_sticker(img, (40, 60, 160, 130), plaque_box=None, far_recall=True, fast_live=True)
+        self.assertLessEqual(calls["n"], 3)
+
+        calls["n"] = 0
+        eng.read_vehicle_sticker(img, (40, 60, 160, 130), plaque_box=(75, 42, 125, 58), far_recall=True, fast_live=True)
+        self.assertLessEqual(calls["n"], 3)
+
+        calls["n"] = 0
+        eng.read_vehicle_sticker(img, (40, 60, 160, 130), plaque_box=None, far_recall=True, fast_live=False)
+        self.assertGreater(calls["n"], 5)
+
+        eng._engine_v6 = SimpleNamespace(
+            text_det=SimpleNamespace(session=SimpleNamespace(session=object())),
+            text_cls=None,
+            text_rec=SimpleNamespace(session=SimpleNamespace(session=object())),
+        )
+        eng.close()
+        self.assertIsNone(eng._engine_v6)
+
+    def test_22_west_edge_blocker_with_nearby_orbiting_npc_triggers_steered_reverse_without_freeze(self) -> None:
+        """复现 225634.log：车被西侧 (18.6,23.5) 顶死，且北东象限 8.2m 处有移动 NPC、后方有历史热力图时，必须在 <=1.8s 触发带转向脱困倒车而非冻死 66 秒。"""
+        rp = StaticBox2D("rp", "rp", "RESTRICTED_PARKING", 26.2, 26.1, 0.0, 0.0, 40.0, 40.0)
+        t = Task22Stage3Bezier.__new__(Task22Stage3Bezier)
+        t.cfg = make_stage3_vla_config(allow_cpu=True)
+        t.s3 = Stage3BezierParams()
+        t.bridge = _FakeBridge([rp])
+        t.traffic_map = DynamicTrafficMap()
+        # 在倒车后方注入历史交通热力图，但当前仅有北东象限 (25.5, 28.4) 8.2m 外的绕圈 NPC（非自车后方倒车包络）
+        for idx, py in enumerate((19.0, 20.0, 21.0, 22.0)):
+            t.traffic_map.record_npc_sample(88, 21.5, py, 0.0, -3.5, 30.0 + 0.4 * idx, obs_depth=6.0)
+        t.tracker = WorldVehicleTracker(SimpleNamespace(), SimpleNamespace(), [rp])
+        t._tracker_lock = None
+        t._primary_restricted = rp
+        t._snap_static_obs = []
+        t._snap_moving_npcs = [(25.5, 28.4, -3.2, 0.2, 110.0, 1650)]
+        t._front_clr_m = 0.35
+        t._front_clr_tag = "vis_car"
+        t._front_blocker_xy = (18.6, 23.5)
+        t._rear_clr_m = 6.5
+        t._flow_sense = -1
+        t._flow_locked = True
+        t._snap_done_ids = set()
+        t._snap_confirmed_xys = []
+        t._snap_track_xy = {36: (19.0, 36.2)}
+        t._closeup_queue = []
+        t._closeup_visited = {36}
+        t._active_closeup_id = 36
+        t._petal_active = False
+        t.state = "PETAL_CLOSEUP"
+        ring_pts, ring_s = build_flow_aligned_bezier_sanctuary_ring(
+            20.01, 22.33, math.radians(-234.87), rp, hl_ring=6.72, hw_ring=6.72, flow_sense=-1, corner_cut_m=4.6
+        )
+        t._sanctuary_path = ring_pts
+        t._sanctuary_s = ring_s
+        t._sanctuary_hint = 0
+        t._patrol_path = ring_pts
+        t._patrol_s = ring_s
+        t._patrol_hint = 0
+
+        cmd_in = PlanCmd(mode="TRACK", target_speed=2.2, lookahead=(19.5, 24.5), gear=1, reason="22s3_hub_to#36")
+        for k in range(28):
+            t._apply_stage3_avoidance(
+                _obs(20.01, 22.33, math.radians(-234.87), 0.0, 110.0 + 0.067 * k), cmd_in, 0.067, 1650 + k
+            )
+            if t.state == "RECOVER_BACK":
+                break
+        self.assertEqual(t.state, "RECOVER_BACK")
+        self.assertGreaterEqual(t._recover_target_back_m, 2.0)
+        self.assertEqual(t._recover_steer_side, 1.0)
+
+    def test_sanctuary_ring_bows_inward_around_mid_edge_blocker(self) -> None:
+        """西侧内枢边中段 (18.8, 23.8) 有停放车阻挡时（远离两角），重建的内枢环必须将中段向场地中心内缩绕开而非直线穿车。"""
+        rp = StaticBox2D("rp", "rp", "RESTRICTED_PARKING", 26.2, 26.1, 0.0, 0.0, 40.0, 40.0)
+        blocker = StaticBox2D("blk", "blk", "VIS_CAR", 18.8, 23.8, 0.0, 0.0, 3.1, 1.95)
+        pts, _ = build_flow_aligned_bezier_sanctuary_ring(
+            21.8,
+            20.0,
+            math.radians(95.0),
+            rp,
+            hl_ring=6.72,
+            hw_ring=6.72,
+            flow_sense=-1,
+            corner_cut_m=4.6,
+            avoid_obs=[blocker],
+        )
+        min_d = min(math.hypot(px - blocker.x, py - blocker.y) for px, py in pts)
+        self.assertGreaterEqual(min_d, 3.0)
 
 
 if __name__ == "__main__":

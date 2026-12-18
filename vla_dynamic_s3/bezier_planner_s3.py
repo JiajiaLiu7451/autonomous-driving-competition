@@ -174,6 +174,128 @@ def build_flow_aligned_bezier_sanctuary_ring(
         ]
     corners = [_to_w(lx, ly) for lx, ly in local_corners]
 
+    # 角点静态障碍自动偏置：若重建环角点撞入已知静物/记忆障碍内，优先内缩（远离外圈 NPC 车道）挑选最大净距安全角点
+    if avoid_obs:
+        min_safe_half = 4.3
+        max_safe_half = max(min_safe_half, 0.5 * min(reg.length, reg.width) - 6.0)
+
+        def _min_obs_slack(px: float, py: float) -> float:
+            worst = 99.0
+            for b in avoid_obs:
+                thr = 2.3 if getattr(b, "kind", "") == "VIS_HAZARD" else 3.0
+                sl = dist(px, py, b.x, b.y) - thr
+                if sl < worst:
+                    worst = sl
+            return worst
+
+        adj_corners: list[Point2D] = []
+        for (lx, ly), (cx, cy) in zip(local_corners, corners):
+            base_sl = _min_obs_slack(cx, cy)
+            if base_sl >= 0.0:
+                adj_corners.append((cx, cy))
+                continue
+            best_pt = (cx, cy)
+            best_sl = base_sl
+            for scales in ((0.76, 0.64), (1.16,)):
+                found_safe = False
+                for sc in scales:
+                    nx_l = max(-max_safe_half, min(max_safe_half, lx * sc))
+                    ny_l = max(-max_safe_half, min(max_safe_half, ly * sc))
+                    if max(abs(nx_l), abs(ny_l)) < min_safe_half:
+                        sgn_lx = 1.0 if lx >= 0.0 else -1.0
+                        sgn_ly = 1.0 if ly >= 0.0 else -1.0
+                        nx_l, ny_l = sgn_lx * min_safe_half, sgn_ly * min_safe_half
+                    wx, wy = _to_w(nx_l, ny_l)
+                    sl_c = _min_obs_slack(wx, wy)
+                    if sl_c > best_sl:
+                        best_sl = sl_c
+                        best_pt = (wx, wy)
+                    if sl_c >= 0.0:
+                        found_safe = True
+                if found_safe:
+                    break
+            adj_corners.append(best_pt)
+        corners = adj_corners
+
+    def _point_to_seg_info(px: float, py: float, pa: Point2D, pb: Point2D) -> tuple[float, float]:
+        vx, vy = pb[0] - pa[0], pb[1] - pa[1]
+        l2 = vx * vx + vy * vy
+        if l2 < 1e-6:
+            return dist(px, py, pa[0], pa[1]), 0.0
+        u = ((px - pa[0]) * vx + (py - pa[1]) * vy) / l2
+        uc = max(0.0, min(1.0, u))
+        qx, qy = pa[0] + uc * vx, pa[1] + uc * vy
+        return dist(px, py, qx, qy), u
+
+    def _deflect_edge_waypoints(pa: Point2D, pb: Point2D) -> list[Point2D]:
+        """对整条内枢直边中段进行静态障碍内缩避让（插入双点平直内缩台，防止单顶点被三次贝塞尔切角拉回障碍包络）。"""
+        if not avoid_obs:
+            return []
+        vx, vy = pb[0] - pa[0], pb[1] - pa[1]
+        seg_len = math.hypot(vx, vy)
+        if seg_len < 2.0:
+            return []
+        raw_hits: list[float] = []
+        for b in avoid_obs:
+            hit_thr = 2.45 if getattr(b, "kind", "") == "VIS_HAZARD" else 3.25
+            d_seg, u = _point_to_seg_info(b.x, b.y, pa, pb)
+            if 0.12 <= u <= 0.88 and d_seg <= hit_thr:
+                raw_hits.append(u)
+        if not raw_hits:
+            return []
+        raw_hits.sort()
+        grouped_u: list[list[float]] = []
+        for u in raw_hits:
+            if (not grouped_u) or (u - grouped_u[-1][-1] > 0.24):
+                grouped_u.append([u])
+            else:
+                grouped_u[-1].append(u)
+
+        def _min_edge_slack(px: float, py: float) -> float:
+            worst = 99.0
+            for b in avoid_obs:
+                thr = 2.75 if getattr(b, "kind", "") == "VIS_HAZARD" else 3.70
+                sl = dist(px, py, b.x, b.y) - thr
+                if sl < worst:
+                    worst = sl
+            return worst
+
+        def _push_inward(ux_pos: float) -> Point2D | None:
+            mx, my = pa[0] + ux_pos * vx, pa[1] + ux_pos * vy
+            ix, iy = reg.x - mx, reg.y - my
+            in_n = math.hypot(ix, iy)
+            if in_n < 1e-4:
+                return None
+            max_step = max(0.0, in_n - 3.2)
+            best_pt = (mx, my)
+            best_sl = _min_edge_slack(mx, my)
+            for shift in (1.6, 2.4, 3.2, 3.9, 4.5):
+                step_s = min(shift, max_step)
+                if step_s <= 0.1:
+                    continue
+                wx = mx + step_s * ix / in_n
+                wy = my + step_s * iy / in_n
+                sl_w = _min_edge_slack(wx, wy)
+                if sl_w > best_sl:
+                    best_sl = sl_w
+                    best_pt = (wx, wy)
+                if sl_w >= 0.0:
+                    best_pt = (wx, wy)
+                    break
+            return best_pt
+
+        out_pts: list[Point2D] = []
+        du = min(0.14, 1.8 / max(4.0, seg_len))
+        for grp in grouped_u:
+            u_lo = max(0.10, min(grp) - du)
+            u_hi = min(0.90, max(grp) + du)
+            u_samples = (u_lo, u_hi) if (u_hi - u_lo) * seg_len >= 1.2 else (sum(grp) / len(grp),)
+            for us in u_samples:
+                pt = _push_inward(us)
+                if pt is not None and ((not out_pts) or dist(out_pts[-1][0], out_pts[-1][1], pt[0], pt[1]) >= 0.6):
+                    out_pts.append(pt)
+        return out_pts
+
     # 选择与自车距离 + 航向顺接 + 静态障碍净空综合最优的顺流切入边中点/角点
     best_idx = 0
     best_cost = float("inf")
@@ -201,8 +323,32 @@ def build_flow_aligned_bezier_sanctuary_ring(
 
     c0 = corners[best_idx]
     c1 = corners[(best_idx + 1) % 4]
-    entry_mid = (0.45 * c0[0] + 0.55 * c1[0], 0.45 * c0[1] + 0.55 * c1[1])
-    edge_yaw0 = math.atan2(c1[1] - c0[1], c1[0] - c0[0])
+    entry_edge_mids = _deflect_edge_waypoints(c0, c1)
+    if entry_edge_mids:
+        # 挑选顺流边上不回头的最近安全起点
+        chosen_k = 0
+        if len(entry_edge_mids) > 1:
+            e_dirx, e_diry = c1[0] - c0[0], c1[1] - c0[1]
+            ego_proj = (ego_x - c0[0]) * e_dirx + (ego_y - c0[1]) * e_diry
+            m0_proj = (entry_edge_mids[0][0] - c0[0]) * e_dirx + (entry_edge_mids[0][1] - c0[1]) * e_diry
+            if ego_proj > m0_proj + 0.5:
+                chosen_k = 1
+        entry_mid = entry_edge_mids[chosen_k]
+        entry_tail_mids = entry_edge_mids[chosen_k + 1 :]
+    else:
+        entry_mid = (0.45 * c0[0] + 0.55 * c1[0], 0.45 * c0[1] + 0.55 * c1[1])
+        entry_tail_mids = []
+        if avoid_obs and any(dist(entry_mid[0], entry_mid[1], b.x, b.y) < 3.0 for b in avoid_obs):
+            in_x, in_y = reg.x - entry_mid[0], reg.y - entry_mid[1]
+            in_n = math.hypot(in_x, in_y)
+            if in_n > 3.8:
+                step_in = min(2.8, max(0.0, in_n - 3.3))
+                entry_mid = (entry_mid[0] + step_in * in_x / in_n, entry_mid[1] + step_in * in_y / in_n)
+    edge_yaw0 = (
+        math.atan2(entry_tail_mids[0][1] - entry_mid[1], entry_tail_mids[0][0] - entry_mid[0])
+        if entry_tail_mids
+        else math.atan2(c1[1] - c0[1], c1[0] - c0[0])
+    )
 
     # 用四控制点三次贝塞尔引导弧从当前车头平滑过渡至顺流边
     d_lead = dist(ego_x, ego_y, entry_mid[0], entry_mid[1])
@@ -213,12 +359,43 @@ def build_flow_aligned_bezier_sanctuary_ring(
         p1 = (ego_x + arm0 * math.cos(ego_yaw), ego_y + arm0 * math.sin(ego_yaw))
         p2 = (entry_mid[0] - arm1 * math.cos(edge_yaw0), entry_mid[1] - arm1 * math.sin(edge_yaw0))
         lead_pts, _ = sample_cubic_bezier(p0, p1, p2, entry_mid, n_samples=max(8, int(math.ceil(d_lead / step_m))))
+        if avoid_obs and len(lead_pts) > 2:
+            def _lead_min_clr(pts_chk: Sequence[Point2D]) -> float:
+                best_c = 99.0
+                for b in avoid_obs:
+                    thr = 2.35 if getattr(b, "kind", "") == "VIS_HAZARD" else 3.05
+                    mc = min(dist(px, py, b.x, b.y) - thr for px, py in pts_chk[1:])
+                    if mc < best_c:
+                        best_c = mc
+                return best_c
+
+            cur_clr = _lead_min_clr(lead_pts)
+            if cur_clr < 0.0:
+                ang_mid = math.atan2(entry_mid[1] - ego_y, entry_mid[0] - ego_x)
+                arm_s = min(1.8, max(0.6, 0.25 * d_lead))
+                p1_alt = (ego_x + arm_s * math.cos(ang_mid), ego_y + arm_s * math.sin(ang_mid))
+                p2_alt = (entry_mid[0] - arm_s * math.cos(edge_yaw0), entry_mid[1] - arm_s * math.sin(edge_yaw0))
+                cand_alt, _ = sample_cubic_bezier(p0, p1_alt, p2_alt, entry_mid, n_samples=max(8, int(math.ceil(d_lead / step_m))))
+                if _lead_min_clr(cand_alt) > cur_clr:
+                    lead_pts = cand_alt
     else:
         lead_pts = [(ego_x, ego_y), entry_mid]
 
     n_corners = max(5, int(math.ceil(4.0 * extra_laps)) + 1)
-    ring_macro = [entry_mid, *[corners[(best_idx + 1 + k) % 4] for k in range(n_corners)]]
-    ring_smooth = smooth_polyline_cubic_bezier(ring_macro, max_cut_m=min(corner_cut_m, 0.44 * min(hl_ring, hw_ring) * 2.0))
+    ring_macro: list[Point2D] = [entry_mid, *entry_tail_mids]
+    edge_deflected = bool(entry_edge_mids)
+    prev_c = c1
+    ring_macro.append(prev_c)
+    for k in range(1, n_corners):
+        nxt_c = corners[(best_idx + 1 + k) % 4]
+        mids_k = _deflect_edge_waypoints(prev_c, nxt_c)
+        if mids_k:
+            edge_deflected = True
+            ring_macro.extend(mids_k)
+        ring_macro.append(nxt_c)
+        prev_c = nxt_c
+    eff_cut = min(corner_cut_m, 2.6) if edge_deflected else min(corner_cut_m, 0.44 * min(hl_ring, hw_ring) * 2.0)
+    ring_smooth = smooth_polyline_cubic_bezier(ring_macro, max_cut_m=eff_cut)
     joined = [*lead_pts[:-1], *ring_smooth]
     path = resample_polyline(joined, step=step_m)
     return path, cumulative_arc_lengths(path)
@@ -317,7 +494,14 @@ def _path_clear_of_static_obbs(
     for b in static_obs:
         if dist(cx_mid, cy_mid, b.x, b.y) > 26.0:
             continue
-        if ignore_target_xy is not None and dist(b.x, b.y, ignore_target_xy[0], ignore_target_xy[1]) <= 1.2:
+        if b.kind == "VIS_HAZARD":
+            len_b, wid_b = 1.20, 1.20
+        elif b.kind == "VIS_CAR" and abs(b.length - b.width) < 0.08 and b.length >= 3.9:
+            if ignore_target_xy is not None and dist(b.x, b.y, ignore_target_xy[0], ignore_target_xy[1]) <= 1.2:
+                len_b, wid_b = 2.35, 2.05
+            else:
+                len_b, wid_b = 2.65, 2.45
+        elif ignore_target_xy is not None and dist(b.x, b.y, ignore_target_xy[0], ignore_target_xy[1]) <= 1.2:
             # 目标待拍车依然必须保持真实物理车身不碰撞（不可忽略，只用紧凑物理全长/全宽）
             len_b = max(2.10, min(4.65, 0.92 * float(getattr(b, "length", 4.4) or 4.4)))
             wid_b = max(1.65, min(2.08, 0.90 * float(getattr(b, "width", 1.9) or 1.9)))

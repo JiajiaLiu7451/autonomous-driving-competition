@@ -734,6 +734,7 @@ class WorldVehicleTracker:
         self._inflight_vlm_until: dict[int, int] = {}
         self._inflight_ocr_until: dict[int, int] = {}
         self._ego_volume: EgoCollisionVolume = EgoCollisionVolume()
+        self.fast_live_ocr: bool = False
 
     def _carve_empty_space_ghosts(
         self,
@@ -1534,14 +1535,16 @@ class WorldVehicleTracker:
 
             # 2) 无锁推理 OCR
             ocr_results: list[tuple[int, str | None, float, str, float, bool]] = []
+            use_fast_live = bool(getattr(self, "fast_live_ocr", False) and getattr(self.ocr, "_supports_fast_live", False))
             for tid_c, bgr_c, bbox_c, plq_c, depth_c, far_c in ocr_jobs:
-                sid, sconf, src = self.ocr.read_vehicle_sticker(
-                    bgr_c,
-                    bbox_c,
-                    plaque_box=plq_c,
-                    expected_prefix=expected_prefix,
-                    far_recall=far_c,
-                )
+                ocr_kw: dict[str, Any] = {
+                    "plaque_box": plq_c,
+                    "expected_prefix": expected_prefix,
+                    "far_recall": far_c,
+                }
+                if use_fast_live:
+                    ocr_kw["fast_live"] = True
+                sid, sconf, src = self.ocr.read_vehicle_sticker(bgr_c, bbox_c, **ocr_kw)
                 ocr_results.append((tid_c, sid, sconf, src, depth_c, far_c))
 
             # 3) 极短持锁 (<0.1ms) 将投票安全合并回对应 track，并释放在途去重标记

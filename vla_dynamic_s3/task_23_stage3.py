@@ -74,6 +74,13 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
             if ort_mod is not None and orig_get_provs is not None:
                 ort_mod.get_available_providers = orig_get_provs
         self.cfg = cfg
+        self.tracker.fast_live_ocr = True
+        self._orig_submit_merged_recog = getattr(self._recog_worker, "submit_merged_recog", None)
+        if callable(self._orig_submit_merged_recog):
+            orig_submit = self._orig_submit_merged_recog
+            self._recog_worker.submit_merged_recog = (  # type: ignore[method-assign]
+                lambda pkg, max_ocr=3, max_vlm=2: orig_submit(pkg, max_ocr=max_ocr, max_vlm=max_vlm)
+            )
         self.s3 = params or Stage3BezierParams()
         self._flow_sense: int = -1  # 默认顺时针 CW（与 2.3(三) 外围 NPC 环流同向）
         self._flow_locked: bool = False
@@ -103,6 +110,11 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
         self.tracker.update_tracks_fast = self._s3_update_tracks_fast  # type: ignore[method-assign]
 
     def close(self) -> None:
+        orig_submit = getattr(self, "_orig_submit_merged_recog", None)
+        rw = getattr(self, "_recog_worker", None)
+        if orig_submit is not None and rw is not None:
+            rw.submit_merged_recog = orig_submit  # type: ignore[method-assign]
+        self._orig_submit_merged_recog = None
         orig_fn = getattr(self, "_orig_update_tracks_fast", None)
         if orig_fn is not None and getattr(self, "tracker", None) is not None:
             self.tracker.update_tracks_fast = orig_fn  # type: ignore[method-assign]
@@ -201,8 +213,12 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
         if reg is None:
             return
         now_t = float(getattr(obs, "used_time", 0.0) or 0.0)
-        mem_obs = [b for exp_t, b in getattr(self, "_teb_mem_obs", []) if exp_t > now_t]
-        ring_obs = [*self._snap_static_obs, *mem_obs]
+        jam_boxes = [
+            StaticBox2D(f"jam_{idx}", f"jam_{idx}", "VIS_CAR", jx, jy, 0.0, 0.0, 2.8, 2.8)
+            for idx, (jx, jy, exp) in enumerate(getattr(self, "_petal_jam_zones", []))
+            if exp > now_t
+        ]
+        ring_obs = [*self._snap_static_obs, *self._active_mem_obs(obs), *jam_boxes]
         hl_s, hw_s = pick_safe_sanctuary_axes(
             reg, self.traffic_map, ring_obs, default_ratio=self.s3.s23_sanctuary_ratio, min_half_m=6.5
         )
@@ -294,7 +310,7 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
         """优先使用双段 `G¹` 三次贝塞尔曲线平滑绕过静态水马/停放车，失败时回退 4 参数局部避让。"""
         if len(self._patrol_path) < 8:
             return False
-        static_all = [*self._snap_static_obs, *self._fence_walls, *self.bridge.buildings]
+        static_all = [*self._snap_static_obs, *self._active_mem_obs(obs), *self._fence_walls, *self.bridge.buildings]
         is_haz = any(k in (self._front_clr_tag or "").lower() for k in ("cone", "barrier", "hazard"))
         for step_span in (18, 26, 34):
             rejoin_idx = min(len(self._patrol_path) - 1, self._patrol_hint + step_span)
@@ -327,13 +343,21 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
         return False
 
     def _enter_sanctuary_stop_23(self, obs: FrameObservation) -> None:
-        """交卷前若自车处于外侧 (>11.5m) 或 NPC 风险区，沿三次贝塞尔引导弧平滑退回无 NPC 安全内环后再刹停上报。"""
+        """交卷前若自车处于外侧/靠近 r≈10.8m NPC 环道，沿三次贝塞尔引导弧平滑退回无 NPC 安全内环后再刹停上报。"""
         reg = self._ring_reg
+        hl_s = self._ring_hlhw[0] if self._ring_hlhw else 7.6
+        if reg is not None:
+            c_i, s_i = math.cos(-reg.yaw_rad), math.sin(-reg.yaw_rad)
+            dx, dy = obs.ego.x - reg.x, obs.ego.y - reg.y
+            lx = dx * c_i - dy * s_i
+            ly = dx * s_i + dy * c_i
+            max_abs_l = max(abs(lx), abs(ly))
+        else:
+            max_abs_l = 0.0
         if reg is not None and (
-            self._traffic_risk(obs.ego.x, obs.ego.y) >= 0.25 or dist(obs.ego.x, obs.ego.y, reg.x, reg.y) > 12.2
+            self._traffic_risk(obs.ego.x, obs.ego.y) >= 0.25 or max_abs_l > (hl_s + 1.4)
         ):
             ang = math.atan2(obs.ego.y - reg.y, obs.ego.x - reg.x)
-            hl_s = self._ring_hlhw[0] if self._ring_hlhw else 8.0
             safe_pt = (reg.x + math.cos(ang) * hl_s * 0.88, reg.y + math.sin(ang) * hl_s * 0.88)
             d_s = dist(obs.ego.x, obs.ego.y, safe_pt[0], safe_pt[1])
             if d_s >= 2.0:
@@ -398,21 +422,54 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
     def _teb_corridor_locked(self, obs: FrameObservation) -> bool:
         return self._is_outside_or_in_gate(obs, margin_inside_m=3.6)
 
+    def _teb_inside_fn(self, obs: FrameObservation):
+        """内枢环巡航期间（非进出闸门、非主动花瓣外探）禁止 TEB 向外偏入 x≈10.7m 移动 NPC 车道，只允许向安全中心绕障！"""
+        reg = self._teb_zone()
+        if reg is None:
+            return None
+        c, s = math.cos(-reg.yaw_rad), math.sin(-reg.yaw_rad)
+        rx, ry = reg.x, reg.y
+        cap_x = 0.5 * reg.length - 2.5
+        cap_y = 0.5 * reg.width - 2.5
+        st = getattr(self, "state", "")
+        in_hub_cruise = (
+            st == "PATROL_SWEEP" and not self._is_outside_or_in_gate(obs, margin_inside_m=6.0)
+        ) or (st == "PETAL_CLOSEUP" and not getattr(self, "_petal_active", False))
+        if in_hub_cruise:
+            hl_s, hw_s = getattr(self, "_ring_hlhw", None) or (7.6, 7.6)
+            dx_e, dy_e = obs.ego.x - rx, obs.ego.y - ry
+            elx = abs(dx_e * c - dy_e * s)
+            ely = abs(dx_e * s + dy_e * c)
+            if max(elx, ely) <= max(hl_s, hw_s) + 2.8:
+                hub_cap_x = max(hl_s + 1.15, 0.5 * reg.length * 0.35)
+                hub_cap_y = max(hw_s + 1.15, 0.5 * reg.width * 0.35)
+                cap_x = min(cap_x, hub_cap_x)
+                cap_y = min(cap_y, hub_cap_y)
+
+        def _excess(x: float, y: float) -> float:
+            dx, dy = x - rx, y - ry
+            return max(abs(dx * c - dy * s) - cap_x, abs(dx * s + dy * c) - cap_y)
+
+        return _excess
+
     def _teb_on_repeated_block(self, obs: FrameObservation, repeat_count: int) -> None:
         if repeat_count < 2:
             return
         if self.state == "PATROL_SWEEP" and (not self._is_outside_or_in_gate(obs, margin_inside_m=2.5)) and len(self._patrol_path) > 4:
             self._patrol_hint = min(len(self._patrol_path) - 2, self._patrol_hint + 14)
         elif self.state == "PETAL_CLOSEUP":
-            tid = self._active_closeup_id
-            if tid is not None:
-                self._closeup_visited.add(tid)
-                print(
-                    f"[2.3-S3 PETAL-SKIP] track#{tid} 连续 {repeat_count} 次触发倒车 -> 立即跳至下一花瓣目标",
-                    flush=True,
-                )
-            self._active_closeup_id = None
-            self._petal_active = False
+            if self._is_near_active_petal_target(obs) or repeat_count >= 3:
+                tid = getattr(self, "_active_closeup_id", None)
+                if tid is not None:
+                    self._closeup_visited.add(tid)
+                    print(
+                        f"[2.3-S3 PETAL-SKIP] track#{tid} 连续 {repeat_count} 次触发倒车 -> 立即跳至下一花瓣目标",
+                        flush=True,
+                    )
+                self._active_closeup_id = None
+                self._petal_active = False
+            if getattr(self, "_sanctuary_path", None) and len(self._sanctuary_path) > 4:
+                self._sanctuary_hint = (int(getattr(self, "_sanctuary_hint", 0) or 0) + 16) % len(self._sanctuary_path)
 
     # ------------------------------------------------------------------ 2.3(三) 高频追踪吞吐保护（无侵入）
     @staticmethod
@@ -485,14 +542,14 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
                     if (not far_used) and tid_c == best_far_tid:
                         far_used = True
                         kept_ocr.append((tid_c, bgr_c, bbox_c, plq_c, depth_c, True))
-                    elif ((plq_c is not None) or ((bbox_c[2] - bbox_c[0]) >= 30)) and close_cnt < 5:
+                    elif ((plq_c is not None) or ((bbox_c[2] - bbox_c[0]) >= 30)) and close_cnt < 2:
                         kept_ocr.append((tid_c, bgr_c, bbox_c, plq_c, depth_c, False))
                         close_cnt += 1
                     else:
                         if inflight_ocr is not None:
                             inflight_ocr.pop(tid_c, None)
                 else:
-                    if close_cnt < 5:
+                    if close_cnt < 2:
                         kept_ocr.append((tid_c, bgr_c, bbox_c, plq_c, depth_c, False))
                         close_cnt += 1
                     else:
@@ -616,9 +673,9 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
                 )
 
         t_lim = max(200.0, float(getattr(obs, "time_limit", 200.0) or 200.0))
-        t_hard_submit = max(45.0, t_lim - 11.0)
-        t_force_stop = max(35.0, t_lim - 32.0)
-        t_petal_cutoff = max(30.0, t_lim - 40.0)
+        t_hard_submit = max(45.0, t_lim - 10.5)
+        t_force_stop = max(35.0, t_lim - 17.5)
+        t_petal_cutoff = max(30.0, t_lim - 23.0)
         if obs.used_time >= t_hard_submit and self.state not in ("PRE_REPORT_STOP", "HOLD_REPORT"):
             self.state = "PRE_REPORT_STOP"
         elif obs.used_time >= t_force_stop and self.state not in ("EXIT_TO_SAFE_STOP", "PRE_REPORT_STOP", "HOLD_REPORT", "RECOVER_BACK"):
@@ -706,7 +763,7 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
                 self.state = "PATROL_SWEEP"
             return self._apply_stage3_avoidance(obs, cmd, dt, frame_id), None
 
-        # 阶段 2.8：短距安全倒车脱困（带零速切挡互锁）
+        # 阶段 2.8：短距安全倒车脱困（带零速切挡互锁 + 实时后方动态 NPC 安全中断）
         if self.state == "RECOVER_BACK":
             if getattr(self, "_active_gear", 1) != 2:
                 # 尚未真正挂入 R（互锁制动/稳停中）：倒车计程与计时从真正开始倒车时起算
@@ -714,10 +771,27 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
                 self._recover_s = 0.0
             self._recover_s += dt
             backed = dist(obs.ego.x, obs.ego.y, self._recover_start_xy[0], self._recover_start_xy[1]) if self._recover_start_xy else 0.0
-            if backed >= self._recover_target_back_m or self._recover_s >= 4.8 or (self._recover_s >= 0.3 and self._rear_clr_m < 1.75):
-                if obs.ego.speed > 0.08 and self._recover_s < 6.2:
+            live_rev_npc = False
+            if self._recover_s >= 0.25 and hasattr(self, "tracker"):
+                rev_threats = extract_all_moving_threats(
+                    self.tracker,
+                    getattr(self, "_snap_moving_npcs", []),
+                    frame_id,
+                    obs.used_time,
+                    lock=getattr(self, "_tracker_lock", None),
+                )
+                if self._has_rear_sector_npc_threat(obs, rev_threats) and any(
+                    dist(obs.ego.x, obs.ego.y, float(it[0]), float(it[1])) <= 4.6 for it in rev_threats
+                ):
+                    live_rev_npc = True
+            if (
+                backed >= self._recover_target_back_m
+                or self._recover_s >= 5.8
+                or (self._recover_s >= 0.3 and (self._rear_clr_m < 1.45 or live_rev_npc))
+            ):
+                if obs.ego.speed > 0.08 and self._recover_s < 6.8:
                     return self._hold(obs, 2, "23s3_rev_settle"), None
-                self._post_recover_grace_s = 1.2
+                self._post_recover_grace_s = 1.8
                 ret = self._recover_return_state
                 if ret == "EXIT_TO_SAFE_STOP":
                     self.state = ret
@@ -736,25 +810,29 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
                     self.state = "PETAL_CLOSEUP"
                 else:
                     self._rebuild_cw_sanctuary_ring(obs, extra_laps=1.10)
-                    if ret == "PATROL_SWEEP" and getattr(self, "_same_spot_rev_cnt", 0) >= 2 and len(self._patrol_path) > 4:
-                        self._patrol_hint = min(max(0, len(self._patrol_path) - 2), 14)
+                    if getattr(self, "_same_spot_rev_cnt", 0) >= 2:
+                        if ret == "PATROL_SWEEP" and len(self._patrol_path) > 4:
+                            self._patrol_hint = min(max(0, len(self._patrol_path) - 2), 14)
+                        elif ret == "PETAL_CLOSEUP" and len(self._sanctuary_path) > 4:
+                            self._sanctuary_hint = min(max(0, len(self._sanctuary_path) - 2), 10)
                     self._petal_active = False  # 保留当前补拍目标，重新规划花瓣
                     self.state = "PETAL_CLOSEUP" if ret == "PETAL_CLOSEUP" else "PATROL_SWEEP"
                 self._teb_ensure()
                 self.teb.reset()
                 return self._hold(obs, 1, "23s3_recover_done"), None
             c_y, s_y = math.cos(obs.ego.yaw), math.sin(obs.ego.yaw)
-            lat_off = 1.6 * self._recover_steer_side
+            steer_s = float(getattr(self, "_recover_steer_side", 0.0) or 0.0)
+            lat_off = 2.2 * steer_s
             bx = obs.ego.x - c_y * 5.0 - s_y * lat_off
             by = obs.ego.y - s_y * 5.0 + c_y * lat_off
             return (
                 PlanCmd(
                     mode="PARK",
-                    target_speed=1.35,
+                    target_speed=1.05,
                     speed_ceiling=self.cfg.hard_speed_ceiling_mps,
                     lookahead=(bx, by),
-                    path_yaw=wrap_pi(obs.ego.yaw + math.pi),
-                    has_rev_ref=True,
+                    path_yaw=math.atan2(by - obs.ego.y, bx - obs.ego.x),
+                    has_rev_ref=(abs(steer_s) < 1e-3),
                     gear=2,
                     reason=f"23s3_recover_rev({backed:.1f}m)",
                 ),
@@ -828,7 +906,7 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
                                 reg,
                                 self._sanctuary_path,
                                 self._sanctuary_hint,
-                                [*self._snap_static_obs, *self._fence_walls, *self.bridge.buildings],
+                                [*self._snap_static_obs, *self._active_mem_obs(obs), *self._fence_walls, *self.bridge.buildings],
                                 is_fenced_zone=True,
                                 standoff_m=self.s3.petal_standoff_m,
                                 max_kappa=self.s3.petal_max_kappa,
@@ -906,5 +984,16 @@ class Task23Stage3Bezier(TebGuardMixin, TaskFunctionZone):
             if rem_ex <= 1.2 or self._safe_exit_elapsed_s >= 12.0:
                 self.state = "PRE_REPORT_STOP"
             return self._apply_stage3_avoidance(obs, cmd_ex, dt, frame_id), None
+
+        if self.state == "PRE_REPORT_STOP":
+            cur_g = int(getattr(self, "_active_gear", 1) or 1)
+            if obs.ego.speed > 0.04 and obs.used_time < t_lim - 4.0:
+                return self._hold(obs, cur_g, "23s3_pre_report_stop"), None
+            self._final_output = self._finalize_report(metacar_mod, obs.used_time)
+            self.state = "HOLD_REPORT"
+            return self._hold(obs, 1, f"23s3_hold_report(rules={len(getattr(self, '_rules', []))})"), self._final_output
+
+        if self.state == "HOLD_REPORT":
+            return self._hold(obs, 1, f"23s3_hold_report(rules={len(getattr(self, '_rules', []))})"), getattr(self, "_final_output", None)
 
         return super().step(obs, msg, frames, cams, dt, frame_id, metacar_mod)

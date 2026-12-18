@@ -103,8 +103,11 @@ class RoleIsolatedRoadGraph:
         self.giant_scc_signal: set[str] = set()
         self.sink_trap_lanes_truck: set[str] = set()
         self.sink_trap_lanes_signal: set[str] = set()
+        self._truck_plaza_scc_cache: dict[tuple[frozenset[str], frozenset[str]], set[str]] = {}
 
         self._build_nodes()
+        # 522 道路实景地图中 type=2 为无漆面路口虚拟连接边界，仅 type=1 (双黄线) 与 type=3 (道路外边实线) 为真实扣分实线
+        self.painted_solid_types: frozenset[int] = frozenset((1, 3) if len(self.lanes) >= 150 else FORBIDDEN_LINES)
         self._build_edges()
         self._compute_scc_and_traps()
 
@@ -262,6 +265,12 @@ class RoleIsolatedRoadGraph:
             cand = self.lanes[lid]
             if cand.length_m < 3.5:
                 continue
+            if cand.road_id != cur.road_id:
+                if (
+                    abs(wrap_pi(cur.start_yaw - cand.start_yaw)) > math.radians(22.0)
+                    or abs(wrap_pi(cur.end_yaw - cand.end_yaw)) > math.radians(22.0)
+                ):
+                    continue
             proj = project_onto_path(cand.centerline, cand.s_table, mx, my)
             d_euc = dist(mx, my, proj.proj_x, proj.proj_y)
             if abs(d_euc - abs(proj.lat_err)) > 0.6:
@@ -368,14 +377,28 @@ class RoleIsolatedRoadGraph:
 
                     turn_penalty_s = ang * 1.4
                     sig_wait_pen_s = 2.4 if (nxt.is_signalized_approach and not cur.is_signalized_approach) else 0.0
-                    tight_sig_pen_s = 2.2 if nxt.min_curve_radius_m < 7.8 else 0.0
-                    # 实测运输车物理最小转弯半径 R_min≈9.44m：在 R<7.5m 且仅 3.5m 宽的外围紧弯（如 Road 308/317）物理必压外侧边线，对卡车施加高额不可达绕行惩罚！
+                    tight_sig_pen_s = 12.0 if nxt.min_curve_radius_m < 6.8 else (2.2 if nxt.min_curve_radius_m < 7.8 else 0.0)
+                    # 实测运输车物理最小转弯半径 R_min≈9.23m：十字无实线广场左转经圆弧桥接后等效半径 R≈9.5m 可顺畅通行 (仅加 3.5s)；
+                    # 仅对进/出口含实线的外围 T 字口 R<7.5m 死角紧弯施加 850s 禁入绕行惩罚，防止卡车被迫绕大圈冲向外围边界墙！
                     truck_curve_pen_s = 0.0
                     if not nxt.is_roundabout:
                         if nxt.min_curve_radius_m < 7.5 and nxt.width <= 4.1:
-                            truck_curve_pen_s = 165.0
+                            dy_c = wrap_pi(nxt.end_yaw - nxt.start_yaw)
+                            cur_inner = cur.left_line_type if dy_c > 0.0 else cur.right_line_type
+                            nxt_free_plaza = (
+                                len(self.lanes) >= 150
+                                and cur.length_m >= 7.0
+                                and (cur_inner not in self.painted_solid_types)
+                                and (nxt.left_line_type not in self.painted_solid_types)
+                                and (nxt.right_line_type not in self.painted_solid_types)
+                                and (
+                                    self.mutex_center is None
+                                    or dist(nxt.centerline[0][0], nxt.centerline[0][1], self.mutex_center[0], self.mutex_center[1]) <= 148.0
+                                )
+                            )
+                            truck_curve_pen_s = 3.5 if nxt_free_plaza else 850.0
                         elif nxt.min_curve_radius_m < 9.3 and nxt.width <= 3.8:
-                            truck_curve_pen_s = (9.3 - nxt.min_curve_radius_m) * 11.0
+                            truck_curve_pen_s = (9.3 - nxt.min_curve_radius_m) * 14.0
                     travel_s = (gap + nxt.length_m) / max(2.0, nom_v) + turn_penalty_s + sig_wait_pen_s + tight_sig_pen_s
                     edge_obj = GraphEdge(
                         target_lane_id=nxt_lid,
@@ -397,8 +420,11 @@ class RoleIsolatedRoadGraph:
                 deferred_cross_edges.sort(key=lambda e: e.base_cost_s)
                 self.adj[lid].append(deferred_cross_edges[0])
 
-            # 2) 同道路相邻车道虚线换道边（严禁跨实线/黄线/边线换道；对 <14m 路口短进口道施加高换道惩罚，强制在上游 >=25m 长直道提前变道，同时自动规避双变单断头外道）
-            lc_cost_s = 2.2 if cur.length_m >= 14.5 else (13.5 if cur.length_m >= 9.5 else 26.0)
+            # 2) 同道路相邻车道虚线换道边（严禁跨实线/黄线/边线换道；522 道路大图对 <14m 路口短进口道施加高换道惩罚，强制在上游长直道提前变道）
+            if len(self.lanes) >= 150:
+                lc_cost_s = 2.2 if cur.length_m >= 14.5 else (13.5 if cur.length_m >= 9.5 else 26.0)
+            else:
+                lc_cost_s = 1.8
             if cur.left_line_type not in FORBIDDEN_LINES:
                 if not cur.left_lane_id or cur.left_lane_id not in self.lanes:
                     cur.left_lane_id = self._discover_parallel_sibling_lane(cur, want_left=True)
@@ -607,6 +633,88 @@ class RoleIsolatedRoadGraph:
         self._dist_row_cache[key] = dist_map
         return dist_map
 
+    def get_truck_plaza_scc(
+        self,
+        blocked_roads: Set[str] = frozenset(),
+        blocked_lanes: Set[str] = frozenset(),
+    ) -> set[str]:
+        """计算并缓存不含任何外围窄 T 字左转急弯 (truck_extra_cost_s < 500s) 且不穿中央互斥区的卡车零压线强连通巡航核 G_plaza。"""
+        b_r = frozenset(blocked_roads)
+        b_l = frozenset(blocked_lanes)
+        key = (b_r, b_l)
+        cached = self._truck_plaza_scc_cache.get(key)
+        if cached is not None:
+            return cached
+        valid_nodes = [
+            lid
+            for lid, ln in self.lanes.items()
+            if not ln.touches_central_mutex and ln.road_id not in b_r and lid not in b_l
+        ]
+        if not valid_nodes:
+            self._truck_plaza_scc_cache[key] = set()
+            return set()
+        valid_set = set(valid_nodes)
+        index_counter = 0
+        indices: dict[str, int] = {}
+        lowlink: dict[str, int] = {}
+        stack: list[str] = []
+        on_stack: set[str] = set()
+        sccs: list[set[str]] = []
+        for root in valid_nodes:
+            if root in indices:
+                continue
+            call_stack: list[tuple[str, int, list[str]]] = []
+            indices[root] = lowlink[root] = index_counter
+            index_counter += 1
+            stack.append(root)
+            on_stack.add(root)
+            nbrs = [
+                e.target_lane_id
+                for e in self.adj.get(root, ())
+                if e.target_lane_id in valid_set
+                and not e.crosses_central_mutex
+                and e.truck_extra_cost_s < 500.0
+            ]
+            call_stack.append((root, 0, nbrs))
+            while call_stack:
+                u, idx_u, u_nbrs = call_stack[-1]
+                if idx_u < len(u_nbrs):
+                    call_stack[-1] = (u, idx_u + 1, u_nbrs)
+                    w = u_nbrs[idx_u]
+                    if w not in indices:
+                        indices[w] = lowlink[w] = index_counter
+                        index_counter += 1
+                        stack.append(w)
+                        on_stack.add(w)
+                        w_nbrs = [
+                            e.target_lane_id
+                            for e in self.adj.get(w, ())
+                            if e.target_lane_id in valid_set
+                            and not e.crosses_central_mutex
+                            and e.truck_extra_cost_s < 500.0
+                        ]
+                        call_stack.append((w, 0, w_nbrs))
+                    elif w in on_stack:
+                        lowlink[u] = min(lowlink[u], indices[w])
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent_u = call_stack[-1][0]
+                        lowlink[parent_u] = min(lowlink[parent_u], lowlink[u])
+                    if lowlink[u] == indices[u]:
+                        comp: set[str] = set()
+                        while True:
+                            w = stack.pop()
+                            on_stack.discard(w)
+                            comp.add(w)
+                            if w == u:
+                                break
+                        sccs.append(comp)
+        sccs.sort(key=len, reverse=True)
+        giant = sccs[0] if (sccs and len(sccs[0]) >= 2) else set()
+        self._truck_plaza_scc_cache[key] = giant
+        return giant
+
     def is_lane_reachable(
         self,
         role: str,
@@ -630,13 +738,15 @@ class RoleIsolatedRoadGraph:
         *,
         blocked_roads: Set[str] = frozenset(),
         blocked_lanes: Set[str] = frozenset(),
-        cover_radius_m: float = 25.5,
+        cover_radius_m: float = 26.5,
     ) -> list[Point2D]:
         """构建覆盖全图非禁区车道的 30m 视野贪心集合覆盖锚点集，并按有向图最短通行时间串成平滑闭合巡检环。"""
         is_signal = role != "truck"
+        is_large_map = len(self.lanes) >= 150
+        eff_cover_radius_m = min(cover_radius_m, 25.8) if is_large_map else cover_radius_m
         b_roads = frozenset(blocked_roads)
         b_lanes = frozenset(blocked_lanes)
-        cache_key = (is_signal, b_roads, b_lanes)
+        cache_key = (is_signal, b_roads, b_lanes, round(eff_cover_radius_m, 2))
         if cache_key in self._coverage_tour_cache:
             return list(self._coverage_tour_cache[cache_key])
 
@@ -644,7 +754,7 @@ class RoleIsolatedRoadGraph:
         sink_traps = self.sink_trap_lanes_signal if is_signal else self.sink_trap_lanes_truck
 
         # 1) 待覆盖的全图道路采样点宇宙 U（包含支路中点以便路过支路口时即可扫出隐藏泊位/信号，但不要求驶入死胡同）
-        universe_pts: list[Point2D] = []
+        raw_universe_pts: list[Point2D] = []
         for ln in self.lanes.values():
             if ln.road_id in b_roads or ln.lane_id in b_lanes or ln.touches_central_mutex:
                 continue
@@ -654,11 +764,20 @@ class RoleIsolatedRoadGraph:
                     continue
             n_pts = len(ln.centerline)
             if ln.length_m > 36.0 and n_pts >= 5:
-                universe_pts.append(ln.centerline[n_pts // 4])
-                universe_pts.append(ln.centerline[n_pts // 2])
-                universe_pts.append(ln.centerline[(3 * n_pts) // 4])
+                raw_universe_pts.append(ln.centerline[n_pts // 4])
+                raw_universe_pts.append(ln.centerline[n_pts // 2])
+                raw_universe_pts.append(ln.centerline[(3 * n_pts) // 4])
             else:
-                universe_pts.append(ln.centerline[n_pts // 2])
+                raw_universe_pts.append(ln.centerline[n_pts // 2])
+
+        if is_large_map and raw_universe_pts:
+            # 1.8m 精确空间去重（消除路口多连接弧重复重叠采样权重偏置；24.5m 走廊管径 + 3.5m 并行邻道 + 1.8m = 29.8m < 30.0m 零盲区）
+            universe_pts: list[Point2D] = []
+            for ux, uy in raw_universe_pts:
+                if all((ux - kx) * (ux - kx) + (uy - ky) * (uy - ky) > 3.24 for kx, ky in universe_pts):
+                    universe_pts.append((ux, uy))
+        else:
+            universe_pts = raw_universe_pts
 
         if not universe_pts:
             self._coverage_tour_cache[cache_key] = []
@@ -671,9 +790,10 @@ class RoleIsolatedRoadGraph:
             for lid in list(giant_scc)[:8]
         )
         candidates: list[tuple[Point2D, str, bool]] = []
+        scc_iter = sorted(giant_scc or set(self.lanes.keys()))
         active_scc = [
             lid
-            for lid in (giant_scc or set(self.lanes.keys()))
+            for lid in scc_iter
             if lid in self.lanes
             and lid not in sink_traps
             and lid not in b_lanes
@@ -693,18 +813,36 @@ class RoleIsolatedRoadGraph:
             if len(mutual) >= 4:
                 active_scc = mutual
 
-        has_long_arterials = is_cyclic_map and sum(1 for lid in active_scc if self.lanes[lid].length_m >= 18.0) >= 12
+        has_straight_blocks = (
+            is_large_map
+            and is_cyclic_map
+            and sum(
+                1
+                for lid in active_scc
+                if self.lanes[lid].length_m >= 28.0 and self.lanes[lid].min_curve_radius_m >= 25.0
+            )
+            >= 12
+        )
+        has_long_arterials = (
+            has_straight_blocks
+            or (is_large_map and is_cyclic_map and sum(1 for lid in active_scc if self.lanes[lid].length_m >= 18.0) >= 12)
+        )
         for lid in active_scc:
             ln = self.lanes[lid]
-            # 巡检驻点优先选在 >=18m 的平直主干道上，避免把巡检锚点钉在 6.8m 路口口袋道或急弯连接道内引发频繁急转
-            if has_long_arterials and (ln.length_m < 16.0 or ln.min_curve_radius_m < 12.0):
+            # 巡检驻点优先选在 >=28m 的平直街区主干道中段，彻底剔除 16~22m 右转专用辅道与路口口袋道引发的绕圈折返
+            if has_straight_blocks and (ln.length_m < 28.0 or ln.min_curve_radius_m < 25.0):
+                continue
+            if (not has_straight_blocks) and has_long_arterials and (ln.length_m < 16.0 or ln.min_curve_radius_m < 12.0):
                 continue
             if (not is_signal) and ln.min_curve_radius_m < 9.8:
                 continue
             n_pts = len(ln.centerline)
-            sample_indices = [n_pts // 2]
-            if ln.length_m >= 42.0 and n_pts >= 7:
-                sample_indices = [n_pts // 4, n_pts // 2, (3 * n_pts) // 4]
+            if is_large_map and has_long_arterials:
+                sample_indices = [min(n_pts - 1, max(0, int(round(0.55 * (n_pts - 1)))))]
+            else:
+                sample_indices = [n_pts // 2]
+                if ln.length_m >= 42.0 and n_pts >= 7:
+                    sample_indices = [n_pts // 4, n_pts // 2, (3 * n_pts) // 4]
             for idx in sample_indices:
                 pt = ln.centerline[idx]
                 if is_signal and self.mutex_center is not None:
@@ -725,41 +863,57 @@ class RoleIsolatedRoadGraph:
             return []
 
         # 3) 构建观测覆盖位掩码 I_a 并运行贪心集合覆盖 (Greedy Set-Cover)
-        r_sq = cover_radius_m * cover_radius_m
+        r_sq = eff_cover_radius_m * eff_cover_radius_m
         masks: list[int] = []
-        for pt, _lid, _is_rb in candidates:
-            px, py = pt
+        for pt, lid_c, _is_rb in candidates:
+            ln_c = self.lanes[lid_c]
+            nc_pts = len(ln_c.centerline)
+            if is_large_map and has_long_arterials and nc_pts >= 6:
+                sweep_pts = [
+                    ln_c.centerline[min(nc_pts - 1, max(0, int(round(f * (nc_pts - 1)))))]
+                    for f in (0.06, 0.28, 0.50, 0.72, 0.94)
+                ]
+            else:
+                sweep_pts = [pt]
             m = 0
             for u_idx, (ux, uy) in enumerate(universe_pts):
-                dx, dy = px - ux, py - uy
-                if dx * dx + dy * dy <= r_sq:
-                    m |= 1 << u_idx
+                for sx, sy in sweep_pts:
+                    dx, dy = sx - ux, sy - uy
+                    if dx * dx + dy * dy <= r_sq:
+                        m |= 1 << u_idx
+                        break
             masks.append(m)
 
         uncovered = (1 << len(universe_pts)) - 1
         selected_indices: list[int] = []
         used: set[int] = set()
-        while uncovered and len(selected_indices) < 80:
+        max_tour_wps = 80 if is_large_map else 48
+        while uncovered and len(selected_indices) < max_tour_wps:
             best_i = -1
             best_gain = 0
             best_tie = -1e9
-            for i, m in enumerate(masks):
-                if i in used:
-                    continue
-                gain = (m & uncovered).bit_count()
-                if gain <= 0:
-                    continue
-                pt_i, lid_i, is_rb = candidates[i]
-                min_sep = (
-                    min(dist(pt_i[0], pt_i[1], candidates[j][0][0], candidates[j][0][1]) for j in selected_indices)
-                    if selected_indices
-                    else 30.0
-                )
-                tie = min(min_sep, 35.0) * 0.1 + self.lanes[lid_i].length_m * 0.01 - (1.5 if is_rb else 0.0)
-                if gain > best_gain or (gain == best_gain and tie > best_tie):
-                    best_gain = gain
-                    best_tie = tie
-                    best_i = i
+            for allow_parallel_dup in ((False, True) if is_large_map else (True,)):
+                for i, m in enumerate(masks):
+                    if i in used:
+                        continue
+                    gain = (m & uncovered).bit_count()
+                    if gain <= 0:
+                        continue
+                    pt_i, lid_i, is_rb = candidates[i]
+                    min_sep = (
+                        min(dist(pt_i[0], pt_i[1], candidates[j][0][0], candidates[j][0][1]) for j in selected_indices)
+                        if selected_indices
+                        else 30.0
+                    )
+                    if (not allow_parallel_dup) and min_sep < 9.5:
+                        continue
+                    tie = min(min_sep, 35.0) * 0.1 + self.lanes[lid_i].length_m * 0.01 - (1.5 if is_rb else 0.0)
+                    if gain > best_gain or (gain == best_gain and tie > best_tie):
+                        best_gain = gain
+                        best_tie = tie
+                        best_i = i
+                if best_i >= 0:
+                    break
             if best_i < 0:
                 break
             used.add(best_i)
@@ -771,7 +925,7 @@ class RoleIsolatedRoadGraph:
             self._coverage_tour_cache[cache_key] = tour_pts
             return list(tour_pts)
 
-        # 4) 按有向图真实通行时间 D[u][v] 最近邻串接 + 有向循环移位平滑化（顺车流无掉头巡检环）
+        # 4) 按有向图真实通行时间 D[u][v] 串接闭合巡检环（522 道路大图启用双向街区走廊聚类 + 2-opt/Or-opt + Viterbi 全局最优行车方向 DP！）
         def _leg_cost(i_from: int, i_to: int) -> float:
             p_a, lid_a, _ = candidates[i_from]
             p_b, lid_b, _ = candidates[i_to]
@@ -784,46 +938,201 @@ class RoleIsolatedRoadGraph:
             c = row.get(lid_b, float("inf"))
             return c if math.isfinite(c) else (dist(p_a[0], p_a[1], p_b[0], p_b[1]) / 2.0 + 120.0)
 
-        rem = list(selected_indices[1:])
-        ordered = [selected_indices[0]]
-        while rem:
-            cur_i = ordered[-1]
-            nxt_i = min(rem, key=lambda j: _leg_cost(cur_i, j))
-            ordered.append(nxt_i)
-            rem.remove(nxt_i)
-
-        # 有向 Or-opt 单点重插局部平滑优化：在不反转有向单行流的前提下消除跨象限折返跳点，缩短 25%~35% 全图巡检时间
-        n_ord = len(ordered)
-        if n_ord >= 4:
-            for _pass in range(3):
-                improved = False
-                for pos in range(n_ord):
-                    node_v = ordered[pos]
-                    prev_v = ordered[(pos - 1) % n_ord]
-                    next_v = ordered[(pos + 1) % n_ord]
-                    remove_saving = _leg_cost(prev_v, node_v) + _leg_cost(node_v, next_v) - _leg_cost(prev_v, next_v)
-                    if remove_saving <= 0.8:
+        if is_large_map and len(selected_indices) >= 4:
+            # 4a) 将同一物理双向街区走廊 (间距 <=15.5m 且平行/反平行，覆盖掩码重合 >=80%) 聚合为双向可选簇，彻底根除对向车道往返绕圈 (7.37km -> ~2.6km)
+            clusters: list[list[int]] = []
+            assigned_sel: set[int] = set()
+            for s_idx in selected_indices:
+                if s_idx in assigned_sel:
+                    continue
+                pt_s, lid_s, _ = candidates[s_idx]
+                yaw_s = self.lanes[lid_s].start_yaw
+                m_s = masks[s_idx]
+                cnt_s = max(1, m_s.bit_count())
+                for o_idx in selected_indices:
+                    if o_idx in assigned_sel:
                         continue
-                    best_ins = -1
-                    best_net = 0.5
-                    for ins in range(n_ord):
-                        if ins == pos or (ins + 1) % n_ord == pos:
+                    pt_o, lid_o, _ = candidates[o_idx]
+                    if dist(pt_s[0], pt_s[1], pt_o[0], pt_o[1]) <= 15.5 and abs(math.sin(self.lanes[lid_o].start_yaw - yaw_s)) <= 0.35:
+                        assigned_sel.add(o_idx)
+                        m_s |= masks[o_idx]
+                cnt_s = max(1, m_s.bit_count())
+                opts: list[int] = []
+                for c_idx, (pt_c, lid_c, _) in enumerate(candidates):
+                    if dist(pt_s[0], pt_s[1], pt_c[0], pt_c[1]) <= 15.5 and abs(math.sin(self.lanes[lid_c].start_yaw - yaw_s)) <= 0.35:
+                        if (masks[c_idx] & m_s).bit_count() >= int(0.78 * cnt_s) or c_idx == s_idx:
+                            opts.append(c_idx)
+                clusters.append(opts or [s_idx])
+
+            n_cl = len(clusters)
+            if n_cl <= 1:
+                tour_pts = [candidates[clusters[0][0]][0]] if clusters else []
+                self._coverage_tour_cache[cache_key] = tour_pts
+                return list(tour_pts)
+
+            leg_memo: dict[tuple[int, int], float] = {}
+
+            def _fast_leg(a: int, b: int) -> float:
+                k_ab = (a, b)
+                v = leg_memo.get(k_ab)
+                if v is None:
+                    v = _leg_cost(a, b)
+                    leg_memo[k_ab] = v
+                return v
+
+            def _viterbi_orient(cl_order: Sequence[int]) -> tuple[float, list[int]]:
+                """给定街区访问顺序 cl_order，用精确环路 Viterbi DP 同时选出每一段街区的最优顺向/对向车道 (O(K * M^2) < 0.08ms)。"""
+                m_cnt = len(cl_order)
+                best_total = float("inf")
+                best_choice: list[int] = [clusters[c][0] for c in cl_order]
+                first_opts = clusters[cl_order[0]]
+                for start_opt in first_opts:
+                    dp_prev: dict[int, float] = {start_opt: 0.0}
+                    back_ptrs: list[dict[int, int]] = []
+                    for step in range(1, m_cnt):
+                        cur_opts = clusters[cl_order[step]]
+                        dp_cur: dict[int, float] = {}
+                        ptr_cur: dict[int, int] = {}
+                        for co in cur_opts:
+                            b_val = float("inf")
+                            b_po = start_opt
+                            for po, p_val in dp_prev.items():
+                                cand_v = p_val + _fast_leg(po, co)
+                                if cand_v < b_val:
+                                    b_val = cand_v
+                                    b_po = po
+                            dp_cur[co] = b_val
+                            ptr_cur[co] = b_po
+                        dp_prev = dp_cur
+                        back_ptrs.append(ptr_cur)
+                    end_best_v = float("inf")
+                    end_best_o = first_opts[0]
+                    for last_o, l_val in dp_prev.items():
+                        tot_v = l_val + _fast_leg(last_o, start_opt)
+                        if tot_v < end_best_v:
+                            end_best_v = tot_v
+                            end_best_o = last_o
+                    if end_best_v < best_total:
+                        best_total = end_best_v
+                        seq = [0] * m_cnt
+                        seq[0] = start_opt
+                        cur_o = end_best_o
+                        for step in range(m_cnt - 1, 0, -1):
+                            seq[step] = cur_o
+                            cur_o = back_ptrs[step - 1][cur_o]
+                        best_choice = seq
+                return (best_total, best_choice)
+
+            # 4b) 全起点方向感知最近邻构造最优初始环路（固定排序确保跨进程 PYTHONHASHSEED 100% 确定性一致）
+            best_cl_order = list(range(n_cl))
+            best_tour_cost, best_cand_seq = _viterbi_orient(best_cl_order)
+            for seed_c in range(n_cl):
+                for seed_o in clusters[seed_c]:
+                    rem_c = [c for c in range(n_cl) if c != seed_c]
+                    ord_c = [seed_c]
+                    cur_o = seed_o
+                    while rem_c:
+                        b_nc = rem_c[0]
+                        b_no = clusters[b_nc][0]
+                        b_lc = float("inf")
+                        for nc in rem_c:
+                            for no in clusters[nc]:
+                                lc = _fast_leg(cur_o, no)
+                                if lc < b_lc:
+                                    b_lc = lc
+                                    b_nc = nc
+                                    b_no = no
+                        ord_c.append(b_nc)
+                        rem_c.remove(b_nc)
+                        cur_o = b_no
+                    c_val, c_seq = _viterbi_orient(ord_c)
+                    if c_val < best_tour_cost:
+                        best_tour_cost = c_val
+                        best_cl_order = ord_c
+                        best_cand_seq = c_seq
+
+            # 4c) 双向 2-opt 子链翻转解交叉 + Or-opt 单簇重插（含半周期移位解首尾跨界交叉弦）
+            for _phase in range(2):
+                for _outer in range(45):
+                    improved_any = False
+                    for i in range(n_cl - 2):
+                        a_prev = best_cand_seq[(i - 1) % n_cl]
+                        a_cur = best_cand_seq[i]
+                        for j in range(i + 1, min(n_cl - (1 if i == 0 else 0), i + n_cl - 1)):
+                            b_cur = best_cand_seq[j]
+                            b_nxt = best_cand_seq[(j + 1) % n_cl]
+                            old_cut = _fast_leg(a_prev, a_cur) + _fast_leg(b_cur, b_nxt)
+                            min_new_cut = min(
+                                _fast_leg(a_prev, bo) + _fast_leg(ao, b_nxt)
+                                for bo in clusters[best_cl_order[j]]
+                                for ao in clusters[best_cl_order[i]]
+                            )
+                            if min_new_cut > old_cut + 12.0:
+                                continue
+                            cand_ord = best_cl_order[:i] + list(reversed(best_cl_order[i : j + 1])) + best_cl_order[j + 1 :]
+                            v_new, seq_new = _viterbi_orient(cand_ord)
+                            if v_new + 0.6 < best_tour_cost:
+                                best_tour_cost = v_new
+                                best_cl_order = cand_ord
+                                best_cand_seq = seq_new
+                                improved_any = True
+                                break
+                        if improved_any:
+                            break
+                    for pos in range(n_cl):
+                        c_v = best_cl_order[pos]
+                        prev_o = best_cand_seq[(pos - 1) % n_cl]
+                        cur_o = best_cand_seq[pos]
+                        next_o = best_cand_seq[(pos + 1) % n_cl]
+                        rem_gain = _fast_leg(prev_o, cur_o) + _fast_leg(cur_o, next_o) - _fast_leg(prev_o, next_o)
+                        if rem_gain <= 0.8:
                             continue
-                        u_a = ordered[ins]
-                        u_b = ordered[(ins + 1) % n_ord]
-                        ins_add = _leg_cost(u_a, node_v) + _leg_cost(node_v, u_b) - _leg_cost(u_a, u_b)
-                        if remove_saving - ins_add > best_net:
-                            best_net = remove_saving - ins_add
-                            best_ins = ins
-                    if best_ins >= 0:
-                        target_after = ordered[best_ins]
-                        ordered.pop(pos)
-                        new_idx = ordered.index(target_after) + 1
-                        ordered.insert(new_idx, node_v)
-                        improved = True
+                        best_ins = -1
+                        best_est = 0.6
+                        for ins in range(n_cl):
+                            if ins == pos or (ins + 1) % n_cl == pos:
+                                continue
+                            ua = best_cand_seq[ins]
+                            ub = best_cand_seq[(ins + 1) % n_cl]
+                            min_add = min(_fast_leg(ua, vo) + _fast_leg(vo, ub) - _fast_leg(ua, ub) for vo in clusters[c_v])
+                            if rem_gain - min_add > best_est:
+                                best_est = rem_gain - min_add
+                                best_ins = ins
+                        if best_ins >= 0:
+                            target_c = best_cl_order[best_ins]
+                            cand_ord = list(best_cl_order)
+                            cand_ord.pop(pos)
+                            cand_ord.insert(cand_ord.index(target_c) + 1, c_v)
+                            v_new, seq_new = _viterbi_orient(cand_ord)
+                            if v_new + 0.5 < best_tour_cost:
+                                best_tour_cost = v_new
+                                best_cl_order = cand_ord
+                                best_cand_seq = seq_new
+                                improved_any = True
+                                break
+                    if not improved_any:
                         break
-                if not improved:
-                    break
+                if _phase == 0 and n_cl >= 6:
+                    rot = n_cl // 2
+                    best_cl_order = best_cl_order[rot:] + best_cl_order[:rot]
+                    best_cand_seq = best_cand_seq[rot:] + best_cand_seq[:rot]
+
+            ordered = best_cand_seq
+            if len(ordered) >= 2:
+                # 固定环路起点相位（完全消除不同进程 PYTHONHASHSEED 导致的起点偏移差异）
+                head_pos = min(
+                    range(len(ordered)),
+                    key=lambda k: (-round(candidates[ordered[k]][0][1], 2), round(candidates[ordered[k]][0][0], 2)),
+                )
+                ordered = ordered[head_pos:] + ordered[:head_pos]
+        else:
+            rem = list(selected_indices[1:])
+            ordered = [selected_indices[0]]
+            while rem:
+                cur_i = ordered[-1]
+                nxt_i = min(rem, key=lambda j: _leg_cost(cur_i, j))
+                ordered.append(nxt_i)
+                rem.remove(nxt_i)
 
         tour_pts = [candidates[i][0] for i in ordered]
         self._coverage_tour_cache[cache_key] = tour_pts
@@ -882,8 +1191,10 @@ class RoleIsolatedRoadGraph:
                 score = d_lat
                 if yaw is not None:
                     is_trap_or_dead = (len(self.adj.get(ln.lane_id, ())) == 0) or (ln.lane_id in sink_traps)
+                    if is_trap_or_dead:
+                        score += 7.5
                     if is_trap_or_dead and (overhang > 0.65 or d_lat > 0.5 * ln.width + 0.35):
-                        score += 16.0
+                        score += 14.0
                     ang = abs(wrap_pi(yaw - proj.path_yaw))
                     if ang > math.radians(100.0):
                         if not allow_opposite_fallback:
@@ -1036,6 +1347,63 @@ class RoleIsolatedRoadGraph:
         self._chain_cache[cache_key] = res
         return res
 
+    def _refine_plaza_goal_lane(
+        self,
+        start_lane: GraphLaneNode,
+        goal_lane: GraphLaneNode,
+        goal_proj: Any,
+        goal_xy: Point2D,
+        *,
+        is_signal: bool,
+        is_trk: bool,
+        blocked_roads: Set[str],
+        blocked_lanes: Set[str],
+        congestion_penalty_s: Mapping[str, float] | None,
+    ) -> tuple[GraphLaneNode, Any]:
+        """当目标锚点落在 522 道路无漆面十字广场中心 (type=2 多条转向弧在 <=2.35m 内重叠，如必经点 O) 时，优选正向通行耗时最短且不直通封闭死胡同的穿行弧。"""
+        if len(self.lanes) < 150 or (2 not in (goal_lane.left_line_type, goal_lane.right_line_type)):
+            return (goal_lane, goal_proj)
+        row_g = self._get_dist_row(
+            start_lane.lane_id,
+            is_signal,
+            frozenset(blocked_roads),
+            frozenset(blocked_lanes),
+            congestion_penalty_s,
+            is_truck=is_trk,
+        )
+        best_g_ln = goal_lane
+        best_g_pr = goal_proj
+        best_g_cost = float("inf")
+        gx, gy = goal_xy
+        for cand_ln in self.lanes.values():
+            if cand_ln.road_id in blocked_roads or cand_ln.lane_id in blocked_lanes:
+                continue
+            if is_signal and cand_ln.touches_central_mutex:
+                continue
+            b0, b1, b2, b3 = cand_ln.bbox
+            if gx < b0 - 2.5 or gx > b1 + 2.5 or gy < b2 - 2.5 or gy > b3 + 2.5:
+                continue
+            c_pr = project_onto_path(cand_ln.centerline, cand_ln.s_table, gx, gy)
+            d_c = dist(gx, gy, c_pr.proj_x, c_pr.proj_y)
+            if d_c > 2.35:
+                continue
+            eta_c = row_g.get(cand_ln.lane_id, float("inf"))
+            if not math.isfinite(eta_c):
+                continue
+            has_open_out = any(
+                (not e.is_lane_change)
+                and self.lanes[e.target_lane_id].road_id not in blocked_roads
+                and e.target_lane_id not in blocked_lanes
+                and not (is_signal and (e.crosses_central_mutex or self.lanes[e.target_lane_id].touches_central_mutex))
+                for e in self.adj.get(cand_ln.lane_id, ())
+            )
+            c_score = eta_c + d_c * 1.5 + (0.0 if has_open_out else 65.0)
+            if c_score < best_g_cost:
+                best_g_cost = c_score
+                best_g_ln = cand_ln
+                best_g_pr = c_pr
+        return (best_g_ln, best_g_pr)
+
     def plan_route(
         self,
         role: str,
@@ -1086,6 +1454,17 @@ class RoleIsolatedRoadGraph:
 
         start_proj = project_onto_path(start_lane.centerline, start_lane.s_table, start_xy[0], start_xy[1])
         goal_proj = project_onto_path(goal_lane.centerline, goal_lane.s_table, goal_xy[0], goal_xy[1])
+        goal_lane, goal_proj = self._refine_plaza_goal_lane(
+            start_lane,
+            goal_lane,
+            goal_proj,
+            goal_xy,
+            is_signal=is_signal,
+            is_trk=is_trk,
+            blocked_roads=blocked_roads,
+            blocked_lanes=blocked_lanes,
+            congestion_penalty_s=congestion_penalty_s,
+        )
 
         # 同车道且目标在自车前方：直接截取当前车道段并平滑收尾至 goal_xy
         if start_lane.lane_id == goal_lane.lane_id and goal_proj.s >= start_proj.s - 1.5:
@@ -1234,22 +1613,34 @@ class RoleIsolatedRoadGraph:
             reason="routed",
         )
 
-    @staticmethod
-    def _curve_anti_offtrack_bias_m(lane: GraphLaneNode, s: float) -> float:
-        """在右转内侧实线 + 外侧虚线（如 L=6, R=3 右转专用辅道）上施加平滑阿克曼外摆偏置，抵消后内轮切角与纯跟踪弦矢距。"""
-        if lane.min_curve_radius_m > 18.5 or lane.length_m < 6.0:
+    def _is_unpainted_tight_turn(self, lane: GraphLaneNode) -> bool:
+        return (
+            len(self.lanes) >= 150
+            and not lane.is_roundabout
+            and lane.min_curve_radius_m < 7.2
+            and (lane.left_line_type not in self.painted_solid_types)
+            and (lane.right_line_type not in self.painted_solid_types)
+            and abs(wrap_pi(lane.end_yaw - lane.start_yaw)) > 0.45
+        )
+
+    def _curve_anti_offtrack_bias_m(self, lane: GraphLaneNode, s: float) -> float:
+        """在右转内侧实线 + 外侧虚线辅道施加阿克曼外摆偏置；在无标线 T 字/十字路口 R<7.2m 紧弯向路口开阔内侧借道防擦外侧墙角。"""
+        if lane.min_curve_radius_m > 18.5 or lane.length_m < 5.5:
             return 0.0
         dyaw = wrap_pi(lane.end_yaw - lane.start_yaw)
         if abs(dyaw) < 0.35:
             return 0.0
         u = clamp(s / max(1.0, lane.length_m), 0.0, 1.0)
         bell = math.sin(math.pi * u)
-        # 右转 (dyaw < 0): 右侧为弯心内侧，若右侧为实线而左侧为虚线则向左 (+lat) 借 0.56m 防右后轮压边线
-        if dyaw < -0.35 and (lane.right_line_type in FORBIDDEN_LINES) and (lane.left_line_type == LINE_DASH):
-            return 0.56 * bell
-        # 左转 (dyaw > 0): 左侧为弯心内侧，若左侧为实线而右侧为虚线则向右 (-lat) 借 0.56m
-        if dyaw > 0.35 and (lane.left_line_type in FORBIDDEN_LINES) and (lane.right_line_type == LINE_DASH):
-            return -0.56 * bell
+        if self._is_unpainted_tight_turn(lane):
+            return (0.38 if dyaw > 0.0 else -0.38) * bell
+        slip_bias = 0.65 if len(self.lanes) >= 150 else 0.56
+        # 右转 (dyaw < 0): 右侧为弯心内侧，若右侧为实线而左侧为虚线则向左 (+lat) 借道防右后轮压边线
+        if dyaw < -0.35 and (lane.right_line_type in self.painted_solid_types) and (lane.left_line_type == LINE_DASH):
+            return slip_bias * bell
+        # 左转 (dyaw > 0): 左侧为弯心内侧，若左侧为实线而右侧为虚线则向右 (-lat) 借道
+        if dyaw > 0.35 and (lane.left_line_type in self.painted_solid_types) and (lane.right_line_type == LINE_DASH):
+            return -slip_bias * bell
         return 0.0
 
     def _slice_and_blend_single_lane(
@@ -1289,6 +1680,27 @@ class RoleIsolatedRoadGraph:
         pts: list[Point2D] = []
         passes_mutex = False
         n = len(chain_lids)
+        carry_lc_lat: float = 0.0
+
+        def _tight_turn_fillet_mode(k: int) -> tuple[bool, bool, float]:
+            """返回 (can_trim_prev, can_trim_next, dyaw_mid) 供十字广场与外围 T 字口跨虚线内借圆弧桥接。"""
+            if k <= 0 or k >= n - 1:
+                return (False, False, 0.0)
+            e_in = chain_edges[k]
+            e_out = chain_edges[k + 1]
+            if (e_in is not None and e_in.is_lane_change) or (e_out is not None and e_out.is_lane_change):
+                return (False, False, 0.0)
+            mid_ln = self.lanes[chain_lids[k]]
+            if not self._is_unpainted_tight_turn(mid_ln):
+                return (False, False, 0.0)
+            p_ln = self.lanes[chain_lids[k - 1]]
+            nx_ln = self.lanes[chain_lids[k + 1]]
+            dy_m = wrap_pi(mid_ln.end_yaw - mid_ln.start_yaw)
+            in_p = p_ln.left_line_type if dy_m > 0.0 else p_ln.right_line_type
+            in_nx = nx_ln.left_line_type if dy_m > 0.0 else nx_ln.right_line_type
+            can_p = (p_ln.length_m >= 7.0) and (in_p not in self.painted_solid_types)
+            can_nx = (nx_ln.length_m >= 7.0) and (in_nx not in self.painted_solid_types)
+            return (can_p, can_nx, dy_m)
 
         for idx, lid in enumerate(chain_lids):
             ln = self.lanes[lid]
@@ -1298,6 +1710,15 @@ class RoleIsolatedRoadGraph:
             if via_edge is not None and via_edge.crosses_central_mutex:
                 passes_mutex = True
 
+            # 十字无实线广场或外围 T 字口紧弯 (R<7.2m)：当进/出至少一侧内界为虚线/无标线时，由前后段直接以单调宽半径圆弧桥接，彻底消除外墙擦碰！
+            can_p_mid, can_nx_mid, _ = _tight_turn_fillet_mode(idx)
+            if (can_p_mid or can_nx_mid) and pts:
+                continue
+
+            entry_lat_decay: tuple[float, float, float] | None = None  # (s_start, s_end, lat0)
+            if abs(carry_lc_lat) > 1e-4:
+                entry_lat_decay = (0.0, min(ln.length_m, 7.5), carry_lc_lat)
+                carry_lc_lat = 0.0
             if via_edge is not None and via_edge.is_lane_change and pts:
                 cur_tail = pts[-1]
                 proj = project_onto_path(ln.centerline, ln.s_table, cur_tail[0], cur_tail[1])
@@ -1306,15 +1727,23 @@ class RoleIsolatedRoadGraph:
                 lc_end_s = min(ln.length_m, proj.s + span_lc)
                 if idx == n - 1:
                     lc_end_s = min(ln.length_m, max(proj.s + min(16.0, avail_lc), goal_s))
-                # 若短进口口袋道 (如 6.8m 右转专用道) 紧接内侧实线右转弯，换道终点保留 +0.52m 外侧偏置，根除俯冲压右边线！
+                # 若短进口口袋道 (如 6.8m 右转专用道) 紧接内侧实线急转弯，换道终点保留 0.82m 虚线侧偏置并平滑带入弯道，根除俯冲擦碰内侧路缘 (type=3)！
                 lat_target = 0.0
                 if idx + 1 < n and ln.length_m < 14.5:
                     aft_ln = self.lanes[chain_lids[idx + 1]]
                     aft_dyaw = wrap_pi(aft_ln.end_yaw - aft_ln.start_yaw)
-                    if aft_dyaw < -0.35 and (ln.right_line_type in FORBIDDEN_LINES) and (ln.left_line_type == LINE_DASH):
-                        lat_target = 0.52
-                    elif aft_dyaw > 0.35 and (ln.left_line_type in FORBIDDEN_LINES) and (ln.right_line_type == LINE_DASH):
-                        lat_target = -0.52
+                    if len(self.lanes) >= 150:
+                        if aft_dyaw < -0.35 and (ln.right_line_type in self.painted_solid_types) and (ln.left_line_type not in self.painted_solid_types):
+                            lat_target = 0.82
+                            carry_lc_lat = 0.82
+                        elif aft_dyaw > 0.35 and (ln.left_line_type in self.painted_solid_types) and (ln.right_line_type not in self.painted_solid_types):
+                            lat_target = -0.82
+                            carry_lc_lat = -0.82
+                    else:
+                        if aft_dyaw < -0.35 and (ln.right_line_type in FORBIDDEN_LINES) and (ln.left_line_type == LINE_DASH):
+                            lat_target = 0.52
+                        elif aft_dyaw > 0.35 and (ln.left_line_type in FORBIDDEN_LINES) and (ln.right_line_type == LINE_DASH):
+                            lat_target = -0.52
                 steps = 18
                 for k in range(1, steps + 1):
                     u = k / steps
@@ -1326,22 +1755,72 @@ class RoleIsolatedRoadGraph:
                 s_from = lc_end_s
             else:
                 need_fillet = False
-                if idx > 0 and via_edge is not None and not via_edge.is_lane_change:
+                fillet_s_from = 0.0
+                fillet_pyaw0: float | None = None
+                fillet_lat_in = 0.0
+                if idx >= 2 and pts:
+                    cp_prev, cnx_prev, dy_prev = _tight_turn_fillet_mode(idx - 1)
+                    if cp_prev or cnx_prev:
+                        need_fillet = True
+                        if cp_prev and cnx_prev:
+                            fillet_s_from = min(4.2, 0.36 * ln.length_m)
+                        elif cnx_prev:
+                            fillet_s_from = min(5.0, 0.42 * ln.length_m)
+                        else:
+                            fillet_s_from = 0.25
+                        fillet_pyaw0 = self.lanes[chain_lids[idx - 2]].end_yaw
+                        if cnx_prev and (not cp_prev):
+                            # T 字口由支路左转汇入外环墙边 (如 72->352->71 / 212->446->211)：先跨白虚线向内侧借道 0.96m 远离外墙，再五次平滑回中！
+                            fillet_lat_in = 0.96 if dy_prev > 0.0 else -0.96
+                            entry_lat_decay = (fillet_s_from, min(ln.length_m, fillet_s_from + 6.4), fillet_lat_in)
+                if (not need_fillet) and idx > 0 and via_edge is not None and not via_edge.is_lane_change:
                     prev_ln = self.lanes[chain_lids[idx - 1]]
                     dx_p = ln.centerline[0][0] - prev_ln.centerline[-1][0]
                     dy_p = ln.centerline[0][1] - prev_ln.centerline[-1][1]
                     lon_p = dx_p * math.cos(prev_ln.end_yaw) + dy_p * math.sin(prev_ln.end_yaw)
                     ang_p = abs(wrap_pi(ln.start_yaw - prev_ln.end_yaw))
-                    if lon_p < 0.85 and ang_p > 0.45 and math.hypot(dx_p, dy_p) <= 6.5:
+                    if (
+                        lon_p < -0.45
+                        and ang_p > 0.45
+                        and math.hypot(dx_p, dy_p) <= 6.5
+                        and (ln.touches_central_mutex or prev_ln.touches_central_mutex)
+                    ):
                         need_fillet = True
+                        fillet_s_from = min(7.5, 0.34 * ln.length_m)
                 if need_fillet and pts:
-                    s_from = min(7.5, 0.34 * ln.length_m)
+                    s_from = fillet_s_from
                     ex, ey, eyaw = point_at_arc_length(ln.centerline, ln.s_table, s_from)
-                    if len(pts) >= 2:
+                    bias_e = self._curve_anti_offtrack_bias_m(ln, s_from) + fillet_lat_in
+                    if abs(bias_e) > 1e-4:
+                        ex += -math.sin(eyaw) * bias_e
+                        ey += math.cos(eyaw) * bias_e
+                    if fillet_pyaw0 is not None:
+                        pyaw0 = fillet_pyaw0
+                    elif len(pts) >= 2:
                         pyaw0 = math.atan2(pts[-1][1] - pts[-2][1], pts[-1][0] - pts[-2][0])
                     else:
                         pyaw0 = self.lanes[chain_lids[idx - 1]].end_yaw
-                    fillet = self._build_hermite_connector(pts[-1], pyaw0, (ex, ey), eyaw, steps=14)
+                    # 仅对非对称外围 T 字口 (abs(fillet_lat_in) > 0) 限制起始切向量长不超过沿 pyaw0 投影净跨度的 80%，保留十字广场对称圆弧
+                    dx_f = ex - pts[-1][0]
+                    dy_f = ey - pts[-1][1]
+                    proj_along0 = dx_f * math.cos(pyaw0) + dy_f * math.sin(pyaw0)
+                    proj_along1 = dx_f * math.cos(eyaw) + dy_f * math.sin(eyaw)
+                    chord_f = math.hypot(dx_f, dy_f)
+                    if abs(fillet_lat_in) > 1e-4 and chord_f > 0.25 and proj_along0 > 0.3 and proj_along1 > 0.3:
+                        s0 = min(0.45 * chord_f, 0.80 * proj_along0)
+                        s1 = min(0.45 * chord_f, 0.80 * proj_along1)
+                        t0x, t0y = math.cos(pyaw0) * s0, math.sin(pyaw0) * s0
+                        t1x, t1y = math.cos(eyaw) * s1, math.sin(eyaw) * s1
+                        fillet = []
+                        for kf in range(19):
+                            uf = kf / 18.0
+                            uf2 = uf * uf
+                            uf3 = uf2 * uf
+                            fx = (2.0 * uf3 - 3.0 * uf2 + 1.0) * pts[-1][0] + (uf3 - 2.0 * uf2 + uf) * t0x + (-2.0 * uf3 + 3.0 * uf2) * ex + (uf3 - uf2) * t1x
+                            fy = (2.0 * uf3 - 3.0 * uf2 + 1.0) * pts[-1][1] + (uf3 - 2.0 * uf2 + uf) * t0y + (-2.0 * uf3 + 3.0 * uf2) * ey + (uf3 - uf2) * t1y
+                            fillet.append((fx, fy))
+                    else:
+                        fillet = self._build_hermite_connector(pts[-1], pyaw0, (ex, ey), eyaw, steps=18)
                     pts.extend(fillet[1:])
                 else:
                     if via_edge is not None and via_edge.connector_pts:
@@ -1350,14 +1829,30 @@ class RoleIsolatedRoadGraph:
 
             next_is_lc = (idx + 1 < n) and (chain_edges[idx + 1] is not None) and bool(chain_edges[idx + 1].is_lane_change)
             next_needs_fillet = False
+            fillet_trim_tail = 0.0
             if (idx + 1 < n) and not next_is_lc:
                 nxt_ln = self.lanes[chain_lids[idx + 1]]
                 dx_n = nxt_ln.centerline[0][0] - ln.centerline[-1][0]
                 dy_n = nxt_ln.centerline[0][1] - ln.centerline[-1][1]
                 lon_n = dx_n * math.cos(ln.end_yaw) + dy_n * math.sin(ln.end_yaw)
                 ang_n = abs(wrap_pi(nxt_ln.start_yaw - ln.end_yaw))
-                if lon_n < 0.85 and ang_n > 0.45 and math.hypot(dx_n, dy_n) <= 6.5:
+                cp_nxt, cnx_nxt, _ = _tight_turn_fillet_mode(idx + 1)
+                if cp_nxt or cnx_nxt:
+                    if cp_nxt:
+                        next_needs_fillet = True
+                        fillet_trim_tail = min(4.2, 0.36 * ln.length_m)
+                elif (
+                    lon_n < -0.45
+                    and ang_n > 0.45
+                    and math.hypot(dx_n, dy_n) <= 6.5
+                    and (ln.touches_central_mutex or nxt_ln.touches_central_mutex)
+                ):
                     next_needs_fillet = True
+                    fillet_trim_tail = (
+                        min(11.8, 0.36 * ln.length_m)
+                        if (len(self.lanes) >= 150 and ln.length_m >= 24.0)
+                        else min(7.5, 0.34 * ln.length_m)
+                    )
 
             if next_is_lc:
                 # 紧接着需要虚线换道：短口袋道 (<14m) 提前在 0.35m 立即发起五次平滑换道，充分利用全段纵向空间
@@ -1366,24 +1861,38 @@ class RoleIsolatedRoadGraph:
                 tail_buf = 0.6 if ln.length_m < 14.5 else 2.0
                 s_to = min(max(0.4, ln.length_m - tail_buf), max(s_from + 0.5, anchor_s + lead_s))
             elif next_needs_fillet:
-                trim_tail = min(7.5, 0.34 * ln.length_m)
-                s_to = max(s_from + 0.8, ln.length_m - trim_tail)
+                s_to = max(s_from + 0.8, ln.length_m - fillet_trim_tail)
             elif idx == n - 1:
                 s_to = min(ln.length_m, goal_s + 2.0)
             else:
                 s_to = ln.length_m
 
+            def _extra_decay_lat(s_val: float) -> float:
+                if entry_lat_decay is None:
+                    return 0.0
+                sd0, sd1, lat0 = entry_lat_decay
+                if s_val >= sd1:
+                    return 0.0
+                if s_val <= sd0:
+                    return lat0
+                u_d = (s_val - sd0) / max(0.25, sd1 - sd0)
+                return lat0 * (1.0 - quintic_blend(u_d))
+
             for i, p in enumerate(ln.centerline):
                 s_i = ln.s_table[i]
                 if s_from <= s_i <= s_to:
-                    bias = self._curve_anti_offtrack_bias_m(ln, s_i)
+                    bias = self._curve_anti_offtrack_bias_m(ln, s_i) + _extra_decay_lat(s_i)
                     if abs(bias) > 1e-4:
                         _, _, pyaw = point_at_arc_length(ln.centerline, ln.s_table, s_i)
                         pts.append((p[0] - math.sin(pyaw) * bias, p[1] + math.cos(pyaw) * bias))
                     else:
                         pts.append(p)
             if next_is_lc or next_needs_fillet:
-                tx, ty, _ = point_at_arc_length(ln.centerline, ln.s_table, s_to)
+                tx, ty, tyaw = point_at_arc_length(ln.centerline, ln.s_table, s_to)
+                bias_t = self._curve_anti_offtrack_bias_m(ln, s_to) + _extra_decay_lat(s_to)
+                if abs(bias_t) > 1e-4:
+                    tx += -math.sin(tyaw) * bias_t
+                    ty += math.cos(tyaw) * bias_t
                 if not pts or dist(pts[-1][0], pts[-1][1], tx, ty) > 0.15:
                     pts.append((tx, ty))
             elif idx < n - 1 and (not pts or dist(pts[-1][0], pts[-1][1], ln.centerline[-1][0], ln.centerline[-1][1]) > 0.2):
@@ -1430,6 +1939,17 @@ class RoleIsolatedRoadGraph:
             return float("inf")
         start_proj = project_onto_path(start_lane.centerline, start_lane.s_table, start_xy[0], start_xy[1])
         goal_proj = project_onto_path(goal_lane.centerline, goal_lane.s_table, goal_xy[0], goal_xy[1])
+        goal_lane, goal_proj = self._refine_plaza_goal_lane(
+            start_lane,
+            goal_lane,
+            goal_proj,
+            goal_xy,
+            is_signal=is_signal,
+            is_trk=is_trk,
+            blocked_roads=blocked_roads,
+            blocked_lanes=blocked_lanes,
+            congestion_penalty_s=congestion_penalty_s,
+        )
         max_v = self.cfg.cruise_speed_truck_mps if is_trk else self.cfg.cruise_speed_signal_mps
         if start_lane.lane_id == goal_lane.lane_id and goal_proj.s >= start_proj.s - 1.5:
             return max(0.0, goal_proj.s - start_proj.s) / max(2.0, max_v)

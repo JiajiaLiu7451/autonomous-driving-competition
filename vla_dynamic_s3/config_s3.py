@@ -42,8 +42,8 @@ class Stage3BezierParams:
 
     # 2.2(三) 40x40m 双环 NPC (r_inner≈10m, r_outer≈20m) 之间的无 NPC 顺流安全内枢半径比例
     s22_sanctuary_ratio: float = 0.168      # 40m -> ±6.72m（距 r=10m 内环 NPC 净空 >3.2m，距 r=20m 外环 >13m）
-    # 2.3(三) 50x50m 外围 NPC (r_outer≈16~19.7m) 内侧的顺流安全内环半径比例
-    s23_sanctuary_ratio: float = 0.164      # 50m -> ±8.20m（203436.log 实测 71.6s 全程 0 碰撞、峰值 a_vec=4.24）
+    # 2.3(三) 50x50m 外围/中环 NPC (r_mid≈10.8m, r_outer≈16~19.7m) 内侧的顺流安全内环半径比例
+    s23_sanctuary_ratio: float = 0.152      # 50m -> ±7.60m（距 x≈10.7m 移动 NPC 保持 3.1m 净距，同时远离中心水马）
     ring_corner_cut_m: float = 4.6          # 三次贝塞尔圆角切角长度（峰值曲率 <=0.16 m⁻¹）
     petal_standoff_m: float = 4.95          # 花瓣内侧切向补拍黄金视距（远离外墙与外圈 NPC 走廊）
     petal_max_kappa: float = 0.30           # 阿克曼前轮转向舒适曲率上限

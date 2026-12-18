@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "captured_at": "2026-12-17T20:55:43",
+  "captured_at": "2026-12-18T08:24:25",
   "scenario_id": "v1",
   "name": "厂仓物流协同运输",
   "instance_seed": 0,
@@ -127,7 +127,7 @@
         "role": "Cargo",
         "length": 4.664999961853027,
         "width": 1.8769999742507935,
-        "height": 2.200000524520874,
+        "height": 2.200000286102295,
         "max_speed": 27.77777862548828
       },
       {
@@ -136,7 +136,7 @@
         "role": "Patrol",
         "length": 4.699999809265137,
         "width": 1.8200000524520874,
-        "height": 1.0000007152557373,
+        "height": 1.0000004768371582,
         "max_speed": 50.0
       }
     ]
@@ -120417,7 +120417,7 @@
         "role": "Cargo",
         "length": 4.664999961853027,
         "width": 1.8769999742507935,
-        "height": 2.200000286102295,
+        "height": 2.200000524520874,
         "max_speed": 27.77777862548828
       },
       {
@@ -120426,7 +120426,7 @@
         "role": "Patrol",
         "length": 4.699999809265137,
         "width": 1.8200000524520874,
-        "height": 1.0000007152557373,
+        "height": 1.0000004768371582,
         "max_speed": 50.0
       }
     ],
@@ -120449,12 +120449,12 @@
       "vehicle_id": "el_mwriwq1kmzbh7",
       "role": "truck",
       "display_name": "运输车1",
-      "length": 4.98,
-      "width": 2.18,
-      "height": 2.200000286102295,
+      "length": 4.664999961853027,
+      "width": 1.8769999742507935,
+      "height": 2.200000524520874,
       "wheelbase": 4.08,
       "max_speed_mps": 27.77777862548828,
-      "max_steer_rad": 0.48,
+      "max_steer_rad": 0.416,
       "gnss_ref_mode": "center"
     },
     "el_mwrixnrn1acyo": {
@@ -120463,10 +120463,10 @@
       "display_name": "信号车2",
       "length": 4.699999809265137,
       "width": 1.8200000524520874,
-      "height": 1.0000007152557373,
-      "wheelbase": 2.8,
+      "height": 1.0000004768371582,
+      "wheelbase": 2.85,
       "max_speed_mps": 13.88888888888889,
-      "max_steer_rad": 0.62,
+      "max_steer_rad": 0.458,
       "gnss_ref_mode": "center"
     }
   },
@@ -120615,397 +120615,704 @@
       "road_id": "238",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "431",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "240",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "432",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "236",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "426",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "242",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "437",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "246",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "443",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "248",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "444",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "244",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "438",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "250",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "449",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "270",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "479",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "272",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "480",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "268",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "474",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "274",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "485",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "278",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "491",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "280",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "492",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "276",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "486",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "282",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "497",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "286",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "503",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "288",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "504",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "284",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "498",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "290",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "509",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "116",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "347",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "118",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "348",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "114",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "342",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "120",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "353",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "124",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "359",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "126",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "360",
       "signal_group": "NS",
       "color": "green",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 19.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 19.6200008392334
     },
     {
       "road_id": "122",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "354",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "128",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     },
     {
       "road_id": "365",
       "signal_group": "EW",
       "color": "red",
-      "cycle_elapsed_seconds": 0.40999987721443176,
-      "seconds_until_change": 27.59000015258789
+      "cycle_elapsed_seconds": 0.37999990582466125,
+      "seconds_until_change": 27.6200008392334
     }
   ],
-  "dynamic_speed_zones": {},
-  "discovered_objects": {},
+  "dynamic_speed_zones": {
+    "dyn_sign_29": {
+      "zone_id": "dyn_sign_29",
+      "polygon": [
+        [
+          -54.0,
+          -35.670000076293945
+        ],
+        [
+          -26.0,
+          -35.670000076293945
+        ],
+        [
+          -26.0,
+          -7.670000076293945
+        ],
+        [
+          -54.0,
+          -7.670000076293945
+        ]
+      ],
+      "limit_mps": 4.166666666666667,
+      "warning_m": 24.0
+    },
+    "dyn_sign_27": {
+      "zone_id": "dyn_sign_27",
+      "polygon": [
+        [
+          -30.170000076293945,
+          -57.0
+        ],
+        [
+          -2.1700000762939453,
+          -57.0
+        ],
+        [
+          -2.1700000762939453,
+          -29.0
+        ],
+        [
+          -30.170000076293945,
+          -29.0
+        ]
+      ],
+      "limit_mps": 4.166666666666667,
+      "warning_m": 24.0
+    },
+    "dyn_sign_28": {
+      "zone_id": "dyn_sign_28",
+      "polygon": [
+        [
+          -183.5,
+          -57.0
+        ],
+        [
+          -155.5,
+          -57.0
+        ],
+        [
+          -155.5,
+          -29.0
+        ],
+        [
+          -183.5,
+          -29.0
+        ]
+      ],
+      "limit_mps": 4.166666666666667,
+      "warning_m": 24.0
+    }
+  },
+  "discovered_objects": {
+    "el_mwrixnrn1acyo": {
+      "object_id": "el_mwrixnrn1acyo",
+      "object_type": "sedan",
+      "display_name": "sedan",
+      "first_seen_s": 16.93,
+      "seen_by": [
+        "el_mwriwq1kmzbh7"
+      ],
+      "position": [
+        -85.08,
+        41.842
+      ],
+      "yaw": 1.5708,
+      "length": 4.842,
+      "width": 1.943,
+      "numeric_id": 2,
+      "latest_state": ""
+    },
+    "el_mwriwq1kmzbh7": {
+      "object_id": "el_mwriwq1kmzbh7",
+      "object_type": "truck",
+      "display_name": "truck",
+      "first_seen_s": 16.93,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -75.425,
+        70.049
+      ],
+      "yaw": 3.1269,
+      "length": 5.2,
+      "width": 2.45,
+      "numeric_id": 1,
+      "latest_state": ""
+    },
+    "sign_29": {
+      "object_id": "29",
+      "object_type": "speed_sign_obstacle",
+      "display_name": "SpeedLimit|15",
+      "position": [
+        -40.0,
+        -21.67
+      ],
+      "yaw": 0.0,
+      "speed_limit_mps": 4.167,
+      "first_seen_s": 336.3
+    },
+    "sign_27": {
+      "object_id": "27",
+      "object_type": "speed_sign_obstacle",
+      "display_name": "SpeedLimit|15",
+      "position": [
+        -16.17,
+        -43.0
+      ],
+      "yaw": 0.0,
+      "speed_limit_mps": 4.167,
+      "first_seen_s": 345.29
+    },
+    "el_mwrm8o8dmjasd": {
+      "object_id": "el_mwrm8o8dmjasd",
+      "object_type": "cone",
+      "display_name": "cone",
+      "first_seen_s": 76.32,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        70.002,
+        -109.998
+      ],
+      "yaw": 0.0,
+      "length": 2.333,
+      "width": 2.0,
+      "numeric_id": 13,
+      "latest_state": ""
+    },
+    "el_mwrlxwmabhnrr": {
+      "object_id": "el_mwrlxwmabhnrr",
+      "object_type": "signal",
+      "display_name": "信号 A",
+      "first_seen_s": 91.6,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        33.333,
+        -131.667
+      ],
+      "yaw": 0.0,
+      "length": 0.0,
+      "width": 0.0,
+      "numeric_id": 0,
+      "latest_state": "verified",
+      "hint_detected": true,
+      "raw_hint_sample": "现场铭牌 Key：14EF2E"
+    },
+    "el_mwrtxjoa847vo": {
+      "object_id": "el_mwrtxjoa847vo",
+      "object_type": "two_wheeler",
+      "display_name": "two_wheeler",
+      "first_seen_s": 134.07,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -86.325,
+        -223.799
+      ],
+      "yaw": 2.0503,
+      "length": 2.0,
+      "width": 0.75,
+      "numeric_id": 21,
+      "latest_state": ""
+    },
+    "sign_28": {
+      "object_id": "28",
+      "object_type": "speed_sign_obstacle",
+      "display_name": "SpeedLimit|15",
+      "position": [
+        -169.5,
+        -43.0
+      ],
+      "yaw": 0.0,
+      "speed_limit_mps": 4.167,
+      "first_seen_s": 257.28
+    },
+    "fac_ped2": {
+      "object_id": "fac_ped2",
+      "object_type": "pedestrian",
+      "display_name": "pedestrian",
+      "first_seen_s": 212.31,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -161.92,
+        -26.667
+      ],
+      "yaw": 3.1416,
+      "length": 0.0,
+      "width": 0.0,
+      "numeric_id": 7,
+      "latest_state": ""
+    },
+    "el_mwrmf0gyn6tn2": {
+      "object_id": "el_mwrmf0gyn6tn2",
+      "object_type": "suv",
+      "display_name": "suv",
+      "first_seen_s": 320.21,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -8.25,
+        -6.75
+      ],
+      "yaw": 4.7124,
+      "length": 4.85,
+      "width": 1.93,
+      "numeric_id": 5,
+      "latest_state": ""
+    },
+    "el_mwrty3oynkftx": {
+      "object_id": "el_mwrty3oynkftx",
+      "object_type": "cone",
+      "display_name": "cone",
+      "first_seen_s": 340.93,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -8.332,
+        -84.998
+      ],
+      "yaw": -0.0,
+      "length": 2.333,
+      "width": 2.0,
+      "numeric_id": 24,
+      "latest_state": ""
+    },
+    "el_mwrj5xwvo1lrw": {
+      "object_id": "el_mwrj5xwvo1lrw",
+      "object_type": "beacon",
+      "display_name": "beacon",
+      "first_seen_s": 424.14,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -83.333,
+        -333.333
+      ],
+      "yaw": 0.0,
+      "length": 0.0,
+      "width": 0.0,
+      "numeric_id": 0,
+      "latest_state": ""
+    },
+    "ob_close_c3": {
+      "object_id": "ob_close_c3",
+      "object_type": "cone",
+      "display_name": "cone",
+      "first_seen_s": 424.83,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -81.998,
+        -308.331
+      ],
+      "yaw": 0.0,
+      "length": 2.333,
+      "width": 2.0,
+      "numeric_id": 16,
+      "latest_state": ""
+    },
+    "el_mx92e6vdllp0d": {
+      "object_id": "el_mx92e6vdllp0d",
+      "object_type": "beacon",
+      "display_name": "beacon",
+      "first_seen_s": 483.49,
+      "seen_by": [
+        "el_mwrixnrn1acyo"
+      ],
+      "position": [
+        -81.667,
+        -261.667
+      ],
+      "yaw": 0.0,
+      "length": 0.0,
+      "width": 0.0,
+      "numeric_id": 0,
+      "latest_state": ""
+    }
+  },
   "raw_protocol_extras": {
     "announced_task": {
       "scenario_id": "v1",
@@ -121025,7 +121332,7 @@
           "maximum_speed_mps": 27.77777862548828,
           "length_m": 4.664999961853027,
           "width_m": 1.8769999742507935,
-          "height_m": 2.200000524520874
+          "height_m": 2.200000286102295
         },
         {
           "vehicle_id": "el_mwrixnrn1acyo",
@@ -121035,7 +121342,7 @@
           "maximum_speed_mps": 50.0,
           "length_m": 4.699999809265137,
           "width_m": 1.8200000524520874,
-          "height_m": 1.0000007152557373
+          "height_m": 1.0000004768371582
         }
       ],
       "objectives": [],
@@ -122199,7 +122506,7 @@
       "35",
       "41"
     ],
-    "sink_trap_truck_count": 29,
+    "sink_trap_truck_count": 45,
     "sink_trap_truck_sample": [
       "135",
       "161",
@@ -122207,7 +122514,9 @@
       "170",
       "172",
       "199",
+      "200",
       "205",
+      "210",
       "215",
       "216",
       "25",
@@ -122216,18 +122525,16 @@
       "33",
       "337",
       "35",
+      "351",
       "353",
       "370",
       "372",
+      "376",
       "379",
-      "41",
-      "420",
-      "440",
-      "442",
-      "447",
-      "479"
+      "382",
+      "41"
     ],
-    "sink_trap_signal_count": 41,
+    "sink_trap_signal_count": 61,
     "sink_trap_signal_sample": [
       "100",
       "116",
@@ -122240,7 +122547,9 @@
       "172",
       "185",
       "199",
+      "200",
       "205",
+      "210",
       "215",
       "216",
       "25",
@@ -122251,14 +122560,12 @@
       "33",
       "337",
       "35",
-      "353",
-      "370",
-      "372"
+      "351"
     ],
-    "truck_giant_scc_lanes": 516,
-    "signal_giant_scc_lanes": 468,
-    "coverage_30m_tour_waypoints": 48,
-    "coverage_30m_lane_ratio": 0.9288,
+    "truck_giant_scc_lanes": 484,
+    "signal_giant_scc_lanes": 424,
+    "coverage_30m_tour_waypoints": 36,
+    "coverage_30m_lane_ratio": 0.226,
     "narrow_gates": [
       {
         "object_id": "el_mwrm830zcqhfq",

@@ -267,6 +267,29 @@ class TestAlignedMetaCarTwin(unittest.TestCase):
             f"v3 5车协同未显著压缩 v2 4车耗时 (v2={elapsed_by_ver['v2']:.1f}s, v3={elapsed_by_ver['v3']:.1f}s)",
         )
 
+    def test_captured_522_road_real_map_v1_end_to_end_full_score(self) -> None:
+        """在实采 522 道路 MetaCar 真值地图 captured_v1.json (7.4Hz 实测频率 + 中文铭牌字符串格式) 上端到端验证 1000/1000 满分零扣分完赛！"""
+        cap_path = Path(__file__).resolve().parents[1] / "maps" / "captured_v1.json"
+        if not cap_path.exists():
+            self.skipTest("maps/captured_v1.json 未在当前目录（提交压缩包默认剔除实采地图缓存）")
+        srv = AlignedSceneServer.from_bundle_file(
+            cap_path,
+            seed=2026,
+            auto_step_on_control=True,
+            step_dt=0.135,
+            enable_traffic_lights=True,
+        )
+        srv.hint_template = "铭牌验证码：{key}。"
+        cfg = LogisticsConfig(connect_wait_s=0.0, enable_bev=False)
+        with MultiAgentSession(backend_api=srv) as sess:
+            runner = LogisticsEpisodeRunner(sess, cfg, enable_disk_log=False)
+            runner.run(max_sim_seconds=600.0, realtime_sleep=False)
+
+        self.assertTrue(srv.finished, f"522 道路 v1 未在 600s 内完赛 (t={srv.sim_time_s:.2f}s, score={srv.score.task_score})")
+        self.assertFalse(srv.score.zeroed, f"522 道路 v1 触发归零: {srv.score.zero_reason}")
+        self.assertEqual(srv.score.safety_deduction, 0, f"522 道路 v1 发生安全扣分: {srv.score.deduction_events}")
+        self.assertEqual(srv.score.task_score, 1000, f"522 道路 v1 未拿满 1000 分: {srv.score.completed_items}")
+
 
 if __name__ == "__main__":
     unittest.main()

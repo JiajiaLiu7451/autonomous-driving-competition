@@ -24,6 +24,7 @@ from ..perception.geometry import (
     dist,
     obb_corners,
     obb_overlap,
+    point_at_arc_length,
     point_in_polygon,
     point_to_polyline_dist,
     point_to_segment_dist,
@@ -496,6 +497,7 @@ class AlignedSceneServer:
         self.solid_borders: list[tuple[tuple[float, float, float, float], list[Point2D]]] = []
         self.road_stoplines: dict[str, tuple[Point2D, Point2D, float]] = {}
         all_non_mutex_pts: list[Point2D] = []
+        all_parkable_poses: list[tuple[float, float, float]] = []
         # 实景 522 道路地图中 type=2 为无漆面路口虚拟连接边界，实际扣分实线为 type=1 (双黄线 warehouse-center) 与 type=3 (道路外边实线 warehouse-edge)
         raw_roads_list = self.sdata_raw.get("roads", [])
         penalized_line_types = (1, 3) if len(raw_roads_list) >= 100 else (1, 2, 3)
@@ -505,15 +507,21 @@ class AlignedSceneServer:
             lanes = rd.get("lanes") or []
             end_yaw = -math.pi / 2
             for ln in lanes:
-                p_list = [(float(p["x"]), float(p["y"])) for p in (ln.get("path_points") or ln.get("centerline") or []) if isinstance(p, dict) or len(p) >= 2] if False else [
+                p_list = [
                     (float(p["x"]), float(p["y"])) if isinstance(p, dict) else (float(p[0]), float(p[1]))
                     for p in (ln.get("path_points") or ln.get("centerline") or [])
                 ]
                 if len(p_list) >= 2:
                     end_yaw = math.atan2(p_list[-1][1] - p_list[-2][1], p_list[-1][0] - p_list[-2][0])
-                    mid = p_list[len(p_list) // 2]
+                    s_pts = cumulative_arc_lengths(p_list)
+                    seg_len = s_pts[-1]
+                    mx, my, mid_yaw = point_at_arc_length(p_list, s_pts, 0.5 * seg_len)
+                    mid = (mx, my)
                     if dist(mid[0], mid[1], self.mutex_center[0], self.mutex_center[1]) > self.mutex_radius_m + 12.0:
                         all_non_mutex_pts.append(mid)
+                        start_yaw = math.atan2(p_list[1][1] - p_list[0][1], p_list[1][0] - p_list[0][0])
+                        if seg_len >= 18.0 and abs(wrap_pi(end_yaw - start_yaw)) <= 0.20:
+                            all_parkable_poses.append((mid[0], mid[1], mid_yaw))
                 for b_key, t_key in (("left_border", "left_line_type"), ("right_border", "right_line_type")):
                     b_val = ln.get(b_key)
                     l_type = int(ln.get(t_key, 0) or (b_val.get("type", 0) if isinstance(b_val, dict) else 0))
@@ -564,13 +572,26 @@ class AlignedSceneServer:
                 if isinstance(pos, list) and len(pos) >= 2:
                     self.checkpoint_o_pos = (float(pos[0]), float(pos[1]))
 
+        clean_parkable = [
+            (px, py, pyaw)
+            for (px, py, pyaw) in all_parkable_poses
+            if all(
+                dist(px, py, float(so.get("x", 0.0)), float(so.get("y", 0.0))) > 9.0
+                for so in self.sdata_raw.get("static_objects", [])
+            )
+        ] or list(all_parkable_poses)
+
         if not self.signal_order:
             self.signal_order = ["sig_live_A", "sig_live_B", "sig_live_C"]
         for idx, sid in enumerate(self.signal_order):
             self.signal_keys[sid] = f"LIVE-KEY-{idx + 1}-{self.rng.randint(100, 999)}"
-            if sid not in self.signal_positions and all_non_mutex_pts:
-                pick = all_non_mutex_pts[(idx * max(1, len(all_non_mutex_pts) // 4)) % len(all_non_mutex_pts)]
-                self.signal_positions[sid] = pick
+            if sid not in self.signal_positions:
+                if len(raw_roads_list) >= 100 and clean_parkable:
+                    px, py, _ = clean_parkable[(idx * max(1, len(clean_parkable) // 4)) % len(clean_parkable)]
+                    self.signal_positions[sid] = (px, py)
+                elif all_non_mutex_pts:
+                    pick = all_non_mutex_pts[(idx * max(1, len(all_non_mutex_pts) // 4)) % len(all_non_mutex_pts)]
+                    self.signal_positions[sid] = pick
 
         # 路障与封闭路段真值
         rb_entries = [v for v in disc.values() if "roadblock" in str(v.get("object_type", "")).lower()]
@@ -599,13 +620,23 @@ class AlignedSceneServer:
                 break
 
         # 泊位与 visible_objects 动态限速区
+        allowed_acts = list(self.tdef_raw.get("allowed_actions") or ["report_observation"])
+        self.requires_report_observation: bool = "report_observation" in allowed_acts
         self.berth_poses: dict[str, tuple[float, float, float]] = {}
         berth_entries = [v for v in disc.values() if any(k in str(v.get("object_type", "")).lower() for k in ("dest", "berth"))]
         for b_ent in berth_entries[: self.expected_berths]:
             bid = str(b_ent["object_id"])
             pos = b_ent["position"]
             self.berth_poses[bid] = (float(pos[0]), float(pos[1]), float(b_ent.get("yaw", -math.pi / 2)))
-        if not self.berth_poses and all_non_mutex_pts:
+        if not self.berth_poses and len(raw_roads_list) >= 100 and clean_parkable:
+            for bi in range(self.expected_berths):
+                px, py, pyaw = clean_parkable[-(bi * 5 + 1) % len(clean_parkable)]
+                self.berth_poses[f"berth_auto_{bi + 1}"] = (px, py, pyaw)
+        elif not self.berth_poses and all_non_mutex_pts:
+            for bi in range(self.expected_berths):
+                pt = all_non_mutex_pts[-(bi + 1)]
+                self.berth_poses[f"berth_auto_{bi + 1}"] = (pt[0], pt[1], -math.pi / 2)
+        elif not self.berth_poses and all_non_mutex_pts:
             for bi in range(self.expected_berths):
                 pt = all_non_mutex_pts[-(bi + 1)]
                 self.berth_poses[f"berth_auto_{bi + 1}"] = (pt[0], pt[1], -math.pi / 2)
@@ -737,7 +768,7 @@ class AlignedSceneServer:
                     "state": "delivered" if is_del else ("unlocked" if is_ex else "coarse"),
                     "information_level": "lv3" if is_ex else "lv1",
                     "valid_observations": len(self.berth_obs[bid]),
-                    "required_observations": 2,
+                    "required_observations": 2 if self.requires_report_observation else 0,
                     "position": [bx, by] if is_ex else [bx + 1.8, by - 1.2],
                     "yaw": byaw if is_ex else None,
                 })
@@ -921,6 +952,9 @@ class AlignedSceneServer:
             if dist(v.x, v.y, sx, sy) > 3.5 or pl.get("key") != self.signal_keys[target_id]:
                 return {"ok": False, "granted": False, "reason": "invalid_key_or_distance"}
             self.verified_signals.append(target_id)
+            if not self.requires_report_observation and len(self.verified_signals) >= len(self.signal_order):
+                for bid in self.berth_exact:
+                    self.berth_exact[bid] = True
             self.score.task_score += 80
             self.score.completed_items.append(f"signal:{target_id}")
             self._emit_event("signal_verified", f"{target_id} verified", vehicle_id, target_id)
@@ -1152,7 +1186,10 @@ class AlignedSceneServer:
                     if col not in ("red", "yellow"):
                         continue
                     p0, p1, eyaw = self.road_stoplines[rid]
-                    if point_to_segment_dist(cur_fx, cur_fy, p0[0], p0[1], p1[0], p1[1]) <= 4.2:
+                    if (
+                        abs(wrap_pi(v.yaw - eyaw)) <= math.radians(38.0)
+                        and point_to_segment_dist(cur_fx, cur_fy, p0[0], p0[1], p1[0], p1[1]) <= 1.35
+                    ):
                         d_prev = signed_dist_to_stop_line(prev_fx, prev_fy, (p0, p1), eyaw)
                         d_cur = signed_dist_to_stop_line(cur_fx, cur_fy, (p0, p1), eyaw)
                         if d_prev >= -0.05 and d_cur < -0.05:

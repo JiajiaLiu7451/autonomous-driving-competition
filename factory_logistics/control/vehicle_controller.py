@@ -298,17 +298,23 @@ class SingleVehicleController:
         # 1) 前瞻弯道曲率距离斜坡限速：提前 26m 平顺降速，并保持弯道低速直至车身完全出弯，杜绝弯中给油外摆
         proj_c = project_onto_path(pts, s_tab, ego.center_xy[0], ego.center_xy[1])
         max_k = self._preview_max_curvature(pts, s_tab, proj_c.s, lookahead_m=14.0)
-        v_curve_cap = self._compute_curve_speed_cap(pts, s_tab, proj_c.s, self.profile.is_truck)
+        v_curve_cap = self._compute_curve_speed_cap(
+            pts,
+            s_tab,
+            proj_c.s,
+            self.profile.is_truck,
+            is_large_map=(len(graph.lanes) >= 150),
+        )
 
-        # 出弯大偏差防二次反抽油门门控：当横向偏差 >=0.42m 或航向偏差 >=11° 尚未收敛时，严禁猛踩满油冲至 20+km/h 反抽压双黄线！
+        # 出弯大偏差防二次反抽油门门控：仅在驶入直道段 (max_k < 0.032) 且仍残留显著横向/航向偏差时限制提速，不拖慢正常换道与环岛巡航！
         lat_err_abs = abs(proj_c.lat_err)
         yaw_err_abs = abs(wrap_pi(ego.pose.yaw - proj_c.path_yaw))
         v_align_cap = self.cfg.hard_speed_ceiling_mps
-        if not directive.in_narrow_corridor and self._st.active_gear == 1:
-            if lat_err_abs >= 0.85 or yaw_err_abs >= math.radians(18.0):
-                v_align_cap = 1.85
-            elif lat_err_abs >= 0.42 or yaw_err_abs >= math.radians(10.5):
-                v_align_cap = 2.45
+        if not directive.in_narrow_corridor and self._st.active_gear == 1 and max_k < 0.032:
+            if lat_err_abs >= 1.15 or yaw_err_abs >= math.radians(22.0):
+                v_align_cap = 2.35
+            elif lat_err_abs >= 0.72 or yaw_err_abs >= math.radians(14.5):
+                v_align_cap = 3.65
 
         v_goal = (
             0.0
@@ -375,40 +381,70 @@ class SingleVehicleController:
             reason=directive.reason,
         )
 
+    @staticmethod
+    def _windowed_curvature(pts: Sequence[Point2D], s_tab: Sequence[float], idx: int, half_span: int = 4) -> float:
+        """在 ~4.8m 弧长窗口上估计平滑曲率，彻底消除多段折线圆弧 (steps=8) 在折点处的 0.33m^-1 离散伪曲率尖峰！"""
+        n = len(pts)
+        if n < 3:
+            return 0.0
+        i0 = max(0, idx - half_span)
+        i2 = min(n - 1, idx + half_span)
+        if i2 - i0 < 2:
+            return abs(signed_curvature(pts, max(1, min(n - 2, idx))))
+        i1 = (i0 + i2) // 2
+        if i1 == i0 or i1 == i2:
+            return abs(signed_curvature(pts, max(1, min(n - 2, idx))))
+        yaw_a = math.atan2(pts[i1][1] - pts[i0][1], pts[i1][0] - pts[i0][0])
+        yaw_b = math.atan2(pts[i2][1] - pts[i1][1], pts[i2][0] - pts[i1][0])
+        ds = max(0.6, 0.5 * (s_tab[i2] - s_tab[i0]))
+        return abs(wrap_pi(yaw_b - yaw_a)) / ds
+
     def _compute_curve_speed_cap(
         self,
         pts: Sequence[Point2D],
         s_tab: Sequence[float],
         s_now: float,
         is_truck: bool,
+        *,
+        is_large_map: bool = False,
     ) -> float:
         cap = self.cfg.hard_speed_ceiling_mps
-        base_lat_budget = 0.96 if is_truck else min(1.55, self.cfg.a_lat_max_mps2)
-        lead_pad = 6.2 if is_truck else 4.2
-        preview_d = 30.0 if is_truck else 26.0
-        ramp_dec = 1.50 if is_truck else 1.80
-        # 向车后保留 3.6m 曲率保持窗，确保后轴完全驶出急弯前绝不提前解除弯道限速！
+        base_lat_budget = 1.38 if is_truck else min(1.50, self.cfg.a_lat_max_mps2)
+        lead_pad = 4.8 if is_truck else 3.6
+        preview_d = 24.0 if is_truck else (26.5 if is_large_map else 22.5)
+        ramp_dec = 1.75 if is_truck else 2.00
+        # 向车后保留 2.4m 曲率保持窗，确保后轴完全驶出急弯前绝不提前解除弯道限速！
         for i in range(1, len(pts) - 1):
             ds = s_tab[i] - s_now
-            if ds < -3.6:
+            if ds < -2.4:
                 continue
             if ds > preview_d:
                 break
-            k = abs(signed_curvature(pts, i))
+            k = self._windowed_curvature(pts, s_tab, i, half_span=4)
             if k <= 0.015:
                 continue
-            # R <= 11.5m (k >= 0.087) 紧弯额外压低侧向加速度预算，根除 R=7~8m 急弯内 17km/h 加速外摆压边线
-            a_lat = (0.68 if is_truck else 0.78) if k >= 0.087 else base_lat_budget
-            v_floor = 1.65 if k >= 0.087 else 1.85
+            # R <= 8.5m (k >= 0.118) T字极限弯提前 6.4m 降至 <=4.6km/h 入弯；R=8.6~13.8m (k>=0.072) 标准路口弯稳健入弯零切角
+            if k >= 0.118:
+                a_lat = 0.45 if is_truck else 0.48
+                v_floor = 1.22
+                eff_lead = max(lead_pad, 6.4)
+            elif k >= 0.072:
+                a_lat = 1.00 if is_truck else 1.22
+                v_floor = 1.92
+                eff_lead = lead_pad
+            else:
+                a_lat = base_lat_budget
+                v_floor = 2.15
+                eff_lead = lead_pad
             v_corner = max(v_floor, math.sqrt(a_lat / k))
-            rem = max(0.0, ds - lead_pad)
+            rem = max(0.0, ds - eff_lead)
             v_allow = math.sqrt(v_corner * v_corner + 2.0 * ramp_dec * rem)
             if v_allow < cap:
                 cap = v_allow
         return cap
 
-    @staticmethod
-    def _preview_max_curvature(pts: Sequence[Point2D], s_tab: Sequence[float], s_now: float, lookahead_m: float) -> float:
+    @classmethod
+    def _preview_max_curvature(cls, pts: Sequence[Point2D], s_tab: Sequence[float], s_now: float, lookahead_m: float) -> float:
         peak = 0.0
         for i in range(1, len(pts) - 1):
             ds = s_tab[i] - s_now
@@ -416,7 +452,7 @@ class SingleVehicleController:
                 continue
             if ds > lookahead_m:
                 break
-            k = abs(signed_curvature(pts, i))
+            k = cls._windowed_curvature(pts, s_tab, i, half_span=4)
             if k > peak:
                 peak = k
         return peak
@@ -435,8 +471,9 @@ class SingleVehicleController:
         v_abs = abs(ego.speed_mps)
 
         if self._st.active_gear == 2:
-            # 倒车后轴纯跟踪 + 航向阻尼
-            ld = clamp(2.1 + 0.45 * v_abs, 2.0, 5.0)
+            # 倒车后轴纯跟踪 + 航向阻尼（窄断头直道倒退限制最大前轮转角 <=0.13rad，根除倒车打满舵导致 2.35m 前悬外扫压实线！）
+            is_straight_pocket_rev = "dead_end_pocket_reverse" in (directive.reason or "")
+            ld = clamp((3.4 if is_straight_pocket_rev else 2.1) + 0.45 * v_abs, 2.0, 5.5)
             lx, ly, rev_tan_yaw = point_at_arc_length(pts, s_tab, min(s_tab[-1], proj_r.s + ld))
             rev_heading = wrap_pi(ego.pose.yaw + math.pi)
             alpha_rev = wrap_pi(math.atan2(ly - ry, lx - rx) - rev_heading)
@@ -444,6 +481,8 @@ class SingleVehicleController:
             delta_pp = -math.atan2(2.0 * self.profile.wheelbase * math.sin(alpha_rev), eff_ld)
             e_psi = wrap_pi(rev_heading - rev_tan_yaw)
             delta = 0.80 * delta_pp + 0.20 * e_psi
+            if is_straight_pocket_rev:
+                delta = clamp(delta, -0.13, 0.13)
         else:
             # 按前轴前瞻位置 (s_rear + 0.70 * wheelbase) 提取参考曲率前馈
             ff_s = min(s_tab[-1], proj_r.s + 0.70 * self.profile.wheelbase)
@@ -462,19 +501,22 @@ class SingleVehicleController:
                     or abs(proj_r.lat_err) >= 0.26
                 )
             else:
-                # 信号车仅在真实急弯且已降速入弯时收紧预瞄，杜绝高速直道/换道期间预瞄突缩至 <4m 引发离散超调
-                in_turn_recovery = peak_k_near >= 0.080 and v_abs <= 7.2 and (
-                    abs(k_ahead) >= 0.045 or abs(e_psi_raw) >= math.radians(7.5) or abs(proj_r.lat_err) >= 0.30
+                # 信号车在 R<=19m (平滑曲率 k>=0.052) 转弯且已降速入弯时收紧预瞄并启用中心偏差融合，根除内角切实线与 T 字口入弯滞后！
+                in_turn_recovery = (peak_k_near >= 0.13 and v_abs <= 4.8) or (
+                    peak_k_near >= 0.052
+                    and v_abs <= 7.4
+                    and (abs(k_ahead) >= 0.036 or abs(e_psi_raw) >= math.radians(7.0) or abs(proj_r.lat_err) >= 0.28)
                 )
 
             # 离散采样周期安全预瞄下限：确保在多车 7~10Hz (dt~0.135s) 高速巡航时预瞄距离 >= 3.2 帧位移
-            min_ld_dt = max(2.2, v_abs * max(0.38 if self.profile.is_truck else 0.46, 3.2 * dt))
+            ld_floor = 1.65 if (not self.profile.is_truck and peak_k_near >= 0.13) else 2.2
+            min_ld_dt = max(ld_floor, v_abs * max(0.38 if self.profile.is_truck else 0.46, 3.2 * dt))
 
             # 前进挡：窄口穿门与 90° 出入弯提前紧缩预瞄并提高 LQR 比重，杜绝入弯前纯跟踪切内角导致长卡车后内轮压边实线！
             if directive.in_narrow_corridor:
                 ld = max(min_ld_dt, clamp(2.3 + 0.38 * v_abs, 2.3, 4.4))
             elif in_turn_recovery:
-                ld = max(min_ld_dt, clamp(2.2 + 0.32 * v_abs, 2.2, 3.9 if self.profile.is_truck else 4.6))
+                ld = max(min_ld_dt, clamp(ld_floor + 0.30 * v_abs, ld_floor, 3.9 if self.profile.is_truck else 4.5))
             else:
                 ld = max(min_ld_dt, clamp(2.8 + 0.60 * v_abs, 2.8, 9.4))
                 if self.profile.is_truck:
@@ -501,8 +543,8 @@ class SingleVehicleController:
             delta += self._compute_solid_border_nudge(ego, graph, in_narrow=directive.in_narrow_corridor)
 
         raw_norm = clamp((delta / self.profile.max_steer_rad) * self.steer_sign, -1.0, 1.0)
-        # 方向盘角速度限幅（高速巡航适当收紧角速度上限防离散抖动，低速转弯保持满速率灵活响应）
-        rate_gain = 4.2 if (self.profile.is_truck or v_abs <= 6.8) else 3.1
+        # 方向盘角速度限幅（低速极限弯提高打满响应速率防 T 字口转向滞后，高速巡航收紧角速度上限防离散抖动）
+        rate_gain = 5.4 if v_abs <= 3.6 else (4.2 if (self.profile.is_truck or v_abs <= 6.8) else 3.1)
         max_rate = rate_gain * dt
         slewed = clamp(raw_norm, self._st.prev_steer - max_rate, self._st.prev_steer + max_rate)
         self._st.prev_steer = slewed
@@ -557,12 +599,13 @@ class SingleVehicleController:
 
         min_l_clear = float("inf")
         min_r_clear = float("inf")
+        solid_types = getattr(graph, "painted_solid_types", FORBIDDEN_LINES)
         for cln in check_lanes:
-            if cln.left_line_type in FORBIDDEN_LINES and len(cln.left_border) >= 2:
+            if cln.left_line_type in solid_types and len(cln.left_border) >= 2:
                 d_l = min(point_to_polyline_dist(cx, cy, cln.left_border) for cx, cy in left_corners) - margin
                 if d_l < min_l_clear:
                     min_l_clear = d_l
-            if cln.right_line_type in FORBIDDEN_LINES and len(cln.right_border) >= 2:
+            if cln.right_line_type in solid_types and len(cln.right_border) >= 2:
                 d_r = min(point_to_polyline_dist(cx, cy, cln.right_border) for cx, cy in right_corners) - margin
                 if d_r < min_r_clear:
                     min_r_clear = d_r

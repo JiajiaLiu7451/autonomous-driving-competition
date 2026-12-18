@@ -191,6 +191,20 @@ def _upscale_and_sharpen(crop: np.ndarray, scale: float = 2.0, unsharp: bool = T
     return resized
 
 
+def _cap_max_side(bgr: np.ndarray, max_side: int = 320) -> tuple[np.ndarray, float]:
+    """限制裁图最大边长至 `max_side`，避免动态推理形状触发 CUDA BFC Arena 膨胀或 >80ms 延迟。"""
+    if bgr is None or bgr.size == 0:
+        return bgr, 1.0
+    h, w = bgr.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side or max_side < 32:
+        return bgr, 1.0
+    r = float(max_side) / float(longest)
+    nw = max(8, int(round(w * r)))
+    nh = max(8, int(round(h * r)))
+    return cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA), r
+
+
 def _enhance_plaque_clahe(bgr: np.ndarray) -> np.ndarray:
     """LAB 空间局部对比度增强 (CLAHE + 轻锐化)，消除逆光/阴影对 6~9m 侧视黄牌黑字的冲淡效应。"""
     if bgr is None or bgr.size == 0 or bgr.shape[0] < 8 or bgr.shape[1] < 8:
@@ -243,6 +257,8 @@ def detect_yellow_boards(
 class OfflineOCREngine:
     """全离线 PP-OCRv6 引擎（支持自动回退 rapidocr_onnxruntime，绝不访问网络）。"""
 
+    _supports_fast_live: bool = True
+
     def __init__(self, models_dir: Path | None = None, *, require_gpu: bool = False) -> None:
         self.models_dir = Path(models_dir) if models_dir else (MODELS_DIR / "ocr")
         self.require_gpu = bool(require_gpu)
@@ -290,6 +306,7 @@ class OfflineOCREngine:
             logging.getLogger("RapidOCR").setLevel(logging.ERROR)
             params: dict[str, Any] = {
                 "Global.log_level": "error",
+                "Global.use_cls": False,
                 "EngineConfig.onnxruntime.intra_op_num_threads": 2,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             }
@@ -393,6 +410,22 @@ class OfflineOCREngine:
             )
         else:
             self._engine_legacy = RapidOCRLegacy()
+
+    def close(self) -> None:
+        """显式释放底层 RapidOCR / ORT 会话引用，回收 CUDA 显存。"""
+        with self._infer_lock:
+            eng = self._engine_v6
+            if eng is not None:
+                for attr in ("text_det", "text_cls", "text_rec"):
+                    sub = getattr(eng, attr, None)
+                    sess_wrap = getattr(sub, "session", None)
+                    if sess_wrap is not None and hasattr(sess_wrap, "session"):
+                        sess_wrap.session = None
+                    if sub is not None and hasattr(sub, "session"):
+                        sub.session = None
+            self._engine_v6 = None
+            self._engine_legacy = None
+            self._use_cuda_requested = False
 
     def run(self, bgr: np.ndarray, *, min_conf: float = 0.45) -> list[OCRItem]:
         """对任意 OpenCV BGR 图像执行离线 OCR，返回按从上到下排序的结果列表。"""
@@ -519,11 +552,13 @@ class OfflineOCREngine:
         plaque_box: tuple[int, int, int, int] | None = None,
         expected_prefix: str | None = None,
         far_recall: bool = False,
+        fast_live: bool = False,
     ) -> tuple[str | None, float, str]:
         """对单辆车的车顶黄牌（正反双翻）与车门白字执行联合编号识别。
 
         `far_recall=True`：远距(≈9~13.5m)未框出黄牌的静止候选车，额外对车顶带/车身带做 3.2×/2.6× 超分 + LAB-CLAHE 增强后送 PP-OCR，
         减少对贴脸 CLOSEUP 的依赖（得分按 0.9 折扣，避免远距误读压过近景高置信读数）。
+        `fast_live=True`：专用于移动障碍物高频巡检期，每车最多 `<=3` 次小图推理且限幅 `<=320px`，把高耗时多路 CLAHE/超分留给终报深救援。
 
         返回 `(sticker_id, weighted_conf, source_tag)`，其中 `source_tag` 为 `"roof"` / `"roof_flip"` / `"door"`。
         """
@@ -574,6 +609,8 @@ class OfflineOCREngine:
                 scale = 3.6 if ph < 18 else (3.2 if ph < 22 else (2.4 if ph < 36 else 1.6))
                 up = _upscale_and_sharpen(crop, scale=scale, unsharp=True)
                 up = cv2.copyMakeBorder(up, 18, 18, 18, 18, cv2.BORDER_REPLICATE)
+                if fast_live:
+                    up, _ = _cap_max_side(up, 320)
                 # 始终优先用实测 4/4 满分的原始放大裁切（绝不直接替换！），未锁定时再以 CLAHE 对比度增强与 HyperLPR 四点拉正兜底
                 for is_flip, img_p in ((False, up), (True, cv2.flip(up, 1))):
                     for it in self.run(img_p, min_conf=0.42):
@@ -588,7 +625,7 @@ class OfflineOCREngine:
                             best_id, best_conf, best_src = nid, sc, ("roof_flip" if is_flip else "roof")
                     if best_conf >= 0.78:
                         break
-                if best_conf < 0.68 and ph >= 9:
+                if (not fast_live) and best_conf < 0.68 and ph >= 9:
                     up_cl = _enhance_plaque_clahe(up)
                     for is_flip, img_cl in ((False, up_cl), (True, cv2.flip(up_cl, 1))):
                         for it in self.run(img_cl, min_conf=0.45):
@@ -602,7 +639,7 @@ class OfflineOCREngine:
                                 best_id, best_conf, best_src = nid, sc, ("roof_flip" if is_flip else "roof")
                         if best_conf >= 0.76:
                             break
-                if best_conf < 0.55 and (pw / max(1.0, float(ph))) < 2.2:
+                if (not fast_live) and best_conf < 0.55 and (pw / max(1.0, float(ph))) < 2.2:
                     rectified = _rectify_yellow_plaque(crop)
                     if rectified is not None:
                         for is_flip, img_p in ((False, rectified), (True, cv2.flip(rectified, 1))):
@@ -627,6 +664,8 @@ class OfflineOCREngine:
                 scale = 3.0 if (dx2 - dx1) < 75 else (2.6 if (dx2 - dx1) < 110 else 1.8)
                 door_up = _upscale_and_sharpen(door_crop, scale=scale, unsharp=True)
                 door_up = cv2.copyMakeBorder(door_up, 16, 16, 16, 16, cv2.BORDER_REPLICATE)
+                if fast_live:
+                    door_up, _ = _cap_max_side(door_up, 320)
                 for it in self.run(door_up, min_conf=0.44):
                     nid, q = normalize_sticker_id(it.text, expected_prefix=expected_prefix)
                     if nid is None:
@@ -636,7 +675,7 @@ class OfflineOCREngine:
                         best_id, best_conf, best_src = nid, sc, "door"
 
         # 2.5) 整车+车顶干净全图直读兜底（无 unsharp 过锐化，解决窄裁切/CLAHE 糊字导致 0.99 置信度 C-02/C-03 漏识）
-        if best_conf < 0.76 and bw >= 24 and bh >= 16:
+        if ((not fast_live) or plaque_box is None) and best_conf < 0.76 and bw >= 24 and bh >= 16:
             wx1 = max(0, int(x1 - bw * 0.18))
             wx2 = min(w, int(x2 + bw * 0.18))
             wy1 = max(0, int(y1 - bh * 0.52))
@@ -652,6 +691,9 @@ class OfflineOCREngine:
                 )
                 full_up = cv2.copyMakeBorder(full_up, 18, 18, 18, 18, cv2.BORDER_REPLICATE)
                 door_split_y = (y1 - wy1 + 0.12 * bh) * scale_f + 18.0
+                if fast_live:
+                    full_up, r_cap = _cap_max_side(full_up, 320)
+                    door_split_y *= r_cap
                 for it in self.run(full_up, min_conf=0.38):
                     nid, q = normalize_sticker_id(it.text, expected_prefix=expected_prefix)
                     if nid is None:
@@ -660,7 +702,7 @@ class OfflineOCREngine:
                     if sc > best_conf:
                         best_id, best_conf = nid, sc
                         best_src = "door" if it.center[1] >= door_split_y else "roof"
-                if best_conf < 0.74:
+                if ((not fast_live) and best_conf < 0.74) or (fast_live and far_recall and best_conf < 0.72):
                     roof_h = max(24, int(full_up.shape[0] * 0.58))
                     roof_flip = cv2.flip(full_up[:roof_h, :], 1)
                     for it in self.run(roof_flip, min_conf=0.40):
@@ -671,7 +713,7 @@ class OfflineOCREngine:
                         if sc > best_conf:
                             best_id, best_conf = nid, sc
                             best_src = "far_roof_flip" if far_recall else "roof_flip"
-                if best_conf < 0.64:
+                if (not fast_live) and best_conf < 0.64:
                     full_cl = _enhance_plaque_clahe(full_up)
                     for it in self.run(full_cl, min_conf=0.42):
                         nid, q = normalize_sticker_id(it.text, expected_prefix=expected_prefix)
@@ -684,7 +726,7 @@ class OfflineOCREngine:
 
         # 3) 远距/兜底高清召回：先跑无 CLAHE 原色整车 2.6× 锐化放大（实测救回红/蓝车身白字 B-03/B-05/C-02/C-03 达 0.85~1.00，避免 CLAHE 冲淡白字），
         # 未命中再跑车顶带（含车尾视角水平翻转防镜像！）+ 车身中带 3.2×/2.6× 超分 + CLAHE 对比度增强
-        if far_recall and best_conf < 0.55 and bw >= 24 and bh >= 16:
+        if (not fast_live) and far_recall and best_conf < 0.55 and bw >= 24 and bh >= 16:
             rx1_f = max(0, int(x1 - bw * 0.08))
             rx2_f = min(w, int(x2 + bw * 0.08))
             ry1_f = max(0, int(y1 - bh * 0.28))
@@ -704,7 +746,7 @@ class OfflineOCREngine:
                             best_id, best_conf, best_src = nid, sc, ("far_roof_flip" if is_flip else "door")
                     if best_conf >= 0.72:
                         break
-        if far_recall and best_conf < 0.55 and bw >= 16 and bh >= 11:
+        if (not fast_live) and far_recall and best_conf < 0.55 and bw >= 16 and bh >= 11:
             fx1 = max(0, int(x1 - bw * 0.06))
             fx2 = min(w, int(x2 + bw * 0.06))
             bands = (

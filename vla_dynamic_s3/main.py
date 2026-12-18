@@ -421,6 +421,7 @@ def _run_one_session(args: argparse.Namespace) -> int:
         )
     finally:
         dispatcher.close()
+        _close_shared_perception()
         gc.collect()
         sys.stdout = orig_stdout
         try:

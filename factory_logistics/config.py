@@ -175,9 +175,7 @@ class VehicleProfile:
             raw_max_steer = math.radians(float(get("max_steer_deg")))
         max_steer = float(raw_max_steer or def_steer)
         if role == "truck" and length < 5.5:
-            # MetaCar 实景运输车 (Cargo ~4.67x1.88m)：362 帧满舵实测物理最小转弯半径 R_min≈9.25~9.44m (L=4.08, delta_max=0.416)
-            length = max(length, 4.88)
-            width = max(width, 2.02)
+            # MetaCar 实景运输车 (Cargo ~4.67x1.88m)：保留真实车身宽度防 2.4m 锥桶窄门误膨胀锁死，按 362 帧满舵实测标定物理最小转弯半径 R_min≈9.25~9.44m
             wheelbase = max(wheelbase, 4.08)
             if raw_max_steer is None:
                 max_steer = min(max_steer, 0.416)

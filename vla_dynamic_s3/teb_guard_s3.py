@@ -164,6 +164,36 @@ class TebGuardMixin:
     def _teb_static_base(self) -> list[StaticBox2D]:
         return [*getattr(self, "_snap_static_obs", []), *getattr(self.bridge, "buildings", [])]
 
+    @staticmethod
+    def _compact_obs_for_teb(boxes: Sequence[StaticBox2D]) -> list[StaticBox2D]:
+        """去重预膨胀：把给点模型 A* 用的 4.4×4.4 / 2.6×2.6 各向同性方框还原为真实物理核，避免与 TEB 自车半径双重叠加封死 5.5m 通道。"""
+        out: list[StaticBox2D] = []
+        for b in boxes:
+            if b.kind == "VIS_CAR" and abs(b.length - b.width) < 0.08 and b.length >= 3.9:
+                out.append(StaticBox2D(b.id, b.name, b.kind, b.x, b.y, b.z, b.yaw_rad, 2.65, 2.65))
+            elif b.kind == "VIS_HAZARD" and abs(b.length - b.width) < 0.08 and b.length >= 2.0:
+                out.append(StaticBox2D(b.id, b.name, b.kind, b.x, b.y, b.z, b.yaw_rad, 1.10, 1.10))
+            else:
+                out.append(b)
+        return out
+
+    def _is_near_active_petal_target(self, obs: FrameObservation) -> bool:
+        """判断当前受阻是否处于已发起或近距起跳扇区内的花瓣目标，防止远端内枢环受阻连坐误杀跨区目标。"""
+        if getattr(self, "_petal_active", False):
+            return True
+        active_tid = getattr(self, "_active_closeup_id", None)
+        snap_xy = getattr(self, "_snap_track_xy", {})
+        if active_tid is None or active_tid not in snap_xy:
+            return True
+        tx, ty = snap_xy[active_tid]
+        d_t = dist(obs.ego.x, obs.ego.y, tx, ty)
+        if d_t <= 16.5:
+            return True
+        reg = self._teb_zone()
+        if reg is not None and self._petal_flow_da(obs, reg, tx, ty) <= math.radians(108.0) and d_t <= 22.0:
+            return True
+        return False
+
     def _teb_ref(self) -> tuple[Sequence[tuple[float, float]], Sequence[float], int, bool] | None:
         st = getattr(self, "state", "")
         g = lambda n, d=None: getattr(self, n, d)  # noqa: E731
@@ -297,8 +327,44 @@ class TebGuardMixin:
         kept.append((exp_t, box))
         self._teb_mem_obs = kept[-16:]
 
+    def _active_mem_obs(self, obs: FrameObservation) -> list[StaticBox2D]:
+        now_t = float(getattr(obs, "used_time", 0.0) or 0.0)
+        return [b for exp_t, b in getattr(self, "_teb_mem_obs", []) if exp_t > now_t]
+
+    def _has_rear_sector_npc_threat(self, obs: FrameObservation, threats: Sequence[tuple]) -> bool:
+        """仅当移动 NPC 当前或未来 1.5s 处于自车后方/侧后方倒车包络时才阻断倒车，绝不因前向/对侧车道 NPC 误锁死原地！"""
+        if not threats:
+            return False
+        c_y, s_y = math.cos(obs.ego.yaw), math.sin(obs.ego.yaw)
+        for item in threats:
+            tx, ty = float(item[0]), float(item[1])
+            tvx = float(item[2]) if len(item) > 2 else 0.0
+            tvy = float(item[3]) if len(item) > 3 else 0.0
+            for horizon in (0.0, 1.5):
+                dx = (tx + tvx * horizon) - obs.ego.x
+                dy = (ty + tvy * horizon) - obs.ego.y
+                lon = dx * c_y + dy * s_y
+                lat = -dx * s_y + dy * c_y
+                in_box = (-7.8 <= lon <= 1.8 and abs(lat) <= 4.0) if horizon == 0.0 else (-7.2 <= lon <= 1.5 and abs(lat) <= 3.6)
+                if in_box:
+                    return True
+        return False
+
+    def _preferred_reverse_steer_side(self, obs: FrameObservation) -> float:
+        """选择在倒车时把车头摆向安全场地内侧（背离前向障碍车）的方向：`+1` 车头右摆，`-1` 车头左摆。"""
+        zone = self._teb_zone()
+        if zone is not None and dist(obs.ego.x, obs.ego.y, zone.x, zone.y) >= 3.2:
+            lat_c = -(zone.x - obs.ego.x) * math.sin(obs.ego.yaw) + (zone.y - obs.ego.y) * math.cos(obs.ego.yaw)
+            if abs(lat_c) >= 0.6:
+                return 1.0 if lat_c < 0.0 else -1.0
+        blk = getattr(self, "_front_blocker_xy", None)
+        if blk is not None:
+            lat_b = -(blk[0] - obs.ego.x) * math.sin(obs.ego.yaw) + (blk[1] - obs.ego.y) * math.cos(obs.ego.yaw)
+            return 1.0 if lat_b >= 0.0 else -1.0
+        return 0.0
+
     def _teb_static(self, obs: FrameObservation, threats: Sequence[tuple]) -> list[StaticBox2D]:
-        out = list(self._teb_static_base())
+        out = self._compact_obs_for_teb(self._teb_static_base())
         # 1) 合并未过期且附近无移动 NPC 的短期静态记忆障碍（避免倒车丢帧后重撞同一静物）
         valid_mem: list[tuple[float, StaticBox2D]] = []
         for exp_t, box in getattr(self, "_teb_mem_obs", []):
@@ -322,40 +388,57 @@ class TebGuardMixin:
         self, obs: FrameObservation, threats: Sequence[tuple], frame_id: int, why: str, *, urgent: bool, max_len: float | None = None
     ) -> bool:
         self._teb_ensure()
-        L = self.teb.plan_reverse_only(
+        st_rev_obs = self._compact_obs_for_teb(self._teb_static_base())
+        blk = getattr(self, "_front_blocker_xy", None)
+        clr = float(getattr(self, "_front_clr_m", math.inf))
+        if blk is not None and clr < 4.5 and not any(dist(blk[0], blk[1], t[0], t[1]) <= 3.4 for t in threats):
+            st_rev_obs.append(self._build_front_blocker_box(obs, blk, clr, str(getattr(self, "_front_clr_tag", "") or "")))
+
+        pref_side = self._preferred_reverse_steer_side(obs)
+        L, steer_side = self.teb.plan_reverse_escape(
             obs.ego.x,
             obs.ego.y,
             obs.ego.yaw,
-            static_obs=self._teb_static_base(),
+            prefer_steer_side=pref_side,
+            static_obs=st_rev_obs,
             moving_npcs=threats,
             now_t=obs.used_time,
             now_frame=frame_id,
             flow_fn=self.traffic_map.dominant_flow_at,
+            inside_fn=self._teb_inside_fn(obs),
+            risk_fn=self.traffic_map.traffic_risk_at,
         )
         st = getattr(self, "state", "PATROL_SWEEP")
-        eff_max = (min(max_len, 1.75) if max_len is not None else 1.75) if st == "PETAL_CLOSEUP" else max_len
-        if eff_max is not None:
-            L = min(L, eff_max)
+        eff_max = min(max_len, 3.0) if max_len is not None else 3.0
+        L = min(L, eff_max)
         rear_clr = float(getattr(self, "_rear_clr_m", math.inf))
         if math.isfinite(rear_clr):
-            L = min(L, max(0.0, rear_clr - 1.25))
-        near_npc = any(dist(obs.ego.x, obs.ego.y, t[0], t[1]) <= 9.0 for t in threats)
-        if (not urgent) and (not near_npc) and L < 1.0 and rear_clr >= 2.5:
-            # 兜底：无任何移动 NPC 且后方净空充足，严禁因边界盒边缘卡死原地！
-            L = min(2.0, rear_clr - 1.25)
-        if (
-            not urgent
-            and getattr(self, "_deadlock_total_s", 0.0) < 3.4
-            and getattr(self.traffic_map, "has_dynamic_traffic", False)
-        ):
-            c_y, s_y = math.cos(obs.ego.yaw), math.sin(obs.ego.yaw)
-            rail = max(
-                self.traffic_map.traffic_risk_at(obs.ego.x - c_y * 3.0, obs.ego.y - s_y * 3.0),
-                self.traffic_map.traffic_risk_at(obs.ego.x - c_y * 4.6, obs.ego.y - s_y * 4.6),
-            )
-            if rail >= 0.72:
+            L = min(L, max(0.0, rear_clr - 1.15))
+        rear_npc_busy = self._has_rear_sector_npc_threat(obs, threats)
+        if (not urgent) and (not rear_npc_busy) and L < 0.85 and rear_clr >= 2.2:
+            # 兜底：后方无来车且后方净空充足，严禁因边界盒边缘卡死原地！
+            L = min(2.2, max(0.0, rear_clr - 1.15))
+            steer_side = 0.0
+
+        far_from_all_npcs = all(dist(obs.ego.x, obs.ego.y, float(t[0]), float(t[1])) >= 8.2 for t in threats)
+        bypass_heatmap = (
+            urgent
+            or getattr(self, "_deadlock_total_s", 0.0) >= 1.8
+            or getattr(self, "_same_spot_rev_cnt", 0) >= 1
+            or ((not rear_npc_busy) and far_from_all_npcs)
+        )
+        if (not bypass_heatmap) and getattr(self.traffic_map, "has_dynamic_traffic", False) and L >= 0.85:
+            kap = float(getattr(self.teb.p, "reverse_kappa", 0.22)) * steer_side
+            if abs(kap) < 1e-6:
+                end_x = obs.ego.x - L * math.cos(obs.ego.yaw)
+                end_y = obs.ego.y - L * math.sin(obs.ego.yaw)
+            else:
+                h_end = obs.ego.yaw - kap * L
+                end_x = obs.ego.x + (math.sin(h_end) - math.sin(obs.ego.yaw)) / kap
+                end_y = obs.ego.y - (math.cos(h_end) - math.cos(obs.ego.yaw)) / kap
+            if self.traffic_map.traffic_risk_at(end_x, end_y) >= 0.82:
                 return False
-        if L < 1.0:
+        if L < 0.85:
             return False
 
         self._teb_remember_front_blocker(obs, threats)
@@ -367,7 +450,7 @@ class TebGuardMixin:
         eff_repeat = self._same_spot_rev_cnt
         if st == "PETAL_CLOSEUP":
             active_tid = getattr(self, "_active_closeup_id", None)
-            if active_tid is not None:
+            if active_tid is not None and self._is_near_active_petal_target(obs):
                 cnt_t = self._petal_target_rev_cnt.get(int(active_tid), 0) + 1
                 self._petal_target_rev_cnt[int(active_tid)] = cnt_t
                 eff_repeat = max(eff_repeat, cnt_t)
@@ -381,14 +464,15 @@ class TebGuardMixin:
         self._recover_return_state = st if st in ("PETAL_CLOSEUP", "SAFE_APPROACH", "EXIT_TO_SAFE_STOP") else "PATROL_SWEEP"
         self._recover_s = 0.0
         self._recover_start_xy = (obs.ego.x, obs.ego.y)
-        self._recover_steer_side = 0.0  # 与 TEB 校验过的直线倒车轨迹一致
+        self._recover_steer_side = float(steer_side)
         self._recover_target_back_m = L
         self._petal_active = False
         self._teb_blocked_s = 0.0
-        self._deadlock_total_s = 0.0
+        self._deadlock_total_s = min(getattr(self, "_deadlock_total_s", 0.0), 1.5) if self._same_spot_rev_cnt >= 2 else 0.0
         self._stuck_s = 0.0
         self.state = "RECOVER_BACK"
-        print(f"[{self._TEB_TAG.upper()} TEB-REVERSE] {why} -> 时空校验安全的直线倒车 {L:.1f}m", flush=True)
+        kind_s = "带转向脱困倒车" if abs(steer_side) > 0.1 else "直线倒车"
+        print(f"[{self._TEB_TAG.upper()} TEB-REVERSE] {why} -> 时空校验安全的{kind_s} {L:.1f}m", flush=True)
         return True
 
     # ------------------------------------------------------------------ 主守护
@@ -488,43 +572,54 @@ class TebGuardMixin:
                 self._teb_log_t = obs.used_time
             self._teb_log_key = key
 
-        # 视觉近距硬兜底（TEB 只看得见已跟踪目标，未入轨的障碍靠前向相机兜底）
+        # 视觉近距硬兜底（TEB 正在执行的验证级横向大绕行允许低速滑过 >1.02m 侧前隙，避免刚拐头就被直尺门限硬刹死）
         clr = float(getattr(self, "_front_clr_m", math.inf))
         if out.mode == "TRACK":
             swerving = res is not None and abs(res.lat_target) >= 1.4
-            if clr <= 1.55:
+            safe_swerve_escape = (
+                swerving
+                and res is not None
+                and res.min_static_gap >= 0.28
+                and (getattr(self, "_post_recover_grace_s", 0.0) > 0.0 or clr > 1.15)
+            )
+            stop_clr_thr = 1.02 if safe_swerve_escape else 1.50
+            if clr <= stop_clr_thr:
                 out = self._hold(obs, 1, f"{tag}_vis_stop({clr:.1f}m)")
+            elif safe_swerve_escape and clr <= 1.65:
+                if 0.95 < out.target_speed:
+                    out.target_speed = 0.95
+                    out.reason = f"{tag}_vis_swerve({clr:.1f}m)"
             elif clr < 7.5 and not swerving:
                 cap = math.sqrt(2.0 * 0.8 * max(0.0, clr - 1.45))
                 if cap < out.target_speed:
                     out.target_speed = cap
                     out.reason = f"{tag}_vis_yield({clr:.1f}m)"
 
-        near_npc = any(dist(obs.ego.x, obs.ego.y, t[0], t[1]) <= 9.0 for t in threats)
-        # 静态死锁：前进移动全不可行且只能停（或被近距静物顶死）持续 2.2s，且周边无移动 NPC -> 时空校验倒车；
-        # 同步累计连续静物停滞 _deadlock_total_s：>=3.4s 解除历史流量热力图保守否决，>=5.2s 触发硬跳点脱困，绝不原地卡死 56s！
+        rear_npc_busy = self._has_rear_sector_npc_threat(obs, threats)
+        # 静态死锁：仅当真实有移动 NPC 处于自车后方倒车扇区时才延缓倒车，绝不再因前侧绕圈 NPC 把 _deadlock_total_s 清零导致 66s 冻死！
         blocked = (res is not None and res.blocked_forward_motion and res.mode in ("stop", "emergency")) or (
             out.mode == "HOLD" and clr <= 1.55
         )
         static_hold = blocked or (
             out.mode == "HOLD"
             and obs.ego.speed < 0.18
-            and (res is None or res.blocked_forward_motion or (not math.isfinite(res.min_dyn_gap)) or res.min_dyn_gap >= 9.0)
+            and (res is None or res.blocked_forward_motion or (not math.isfinite(res.min_dyn_gap)) or res.min_dyn_gap >= 7.5)
         )
-        self._teb_blocked_s = self._teb_blocked_s + dt if blocked else max(0.0, self._teb_blocked_s - dt)
-        if static_hold and (not near_npc) and (not corridor_locked):
+        self._teb_blocked_s = (self._teb_blocked_s + dt) if blocked else max(0.0, self._teb_blocked_s - 0.5 * dt)
+        if static_hold and (not corridor_locked):
             self._deadlock_total_s = getattr(self, "_deadlock_total_s", 0.0) + dt
-        elif obs.ego.speed >= 0.25:
+        elif out.mode == "TRACK" and obs.ego.speed >= 0.35:
             self._deadlock_total_s = 0.0
         else:
-            self._deadlock_total_s = max(0.0, getattr(self, "_deadlock_total_s", 0.0) - dt)
+            self._deadlock_total_s = max(0.0, getattr(self, "_deadlock_total_s", 0.0) - 0.35 * dt)
 
-        if self._teb_blocked_s >= 2.2 and (not near_npc) and (not corridor_locked):
+        rev_wait_thr = 0.90 if clr <= 1.0 else 1.35
+        if self._teb_blocked_s >= rev_wait_thr and (not rear_npc_busy) and (not corridor_locked):
             if self._teb_try_reverse(obs, threats, frame_id, "静态障碍死锁", urgent=False):
                 return self._hold(obs, self._active_gear, f"{tag}_teb_rev_req")
-            self._teb_blocked_s = 1.4  # 0.8s 后再试；超过 3.4s 将放行实时安全校验
+            self._teb_blocked_s = max(0.0, rev_wait_thr - 0.55)
 
-        if getattr(self, "_deadlock_total_s", 0.0) >= 5.2 and (not near_npc) and (not corridor_locked):
+        if getattr(self, "_deadlock_total_s", 0.0) >= 4.0 and (not corridor_locked):
             self._deadlock_total_s = 0.0
             self._teb_blocked_s = 0.0
             self._teb_remember_front_blocker(obs, threats)
@@ -532,12 +627,16 @@ class TebGuardMixin:
                 (jx, jy, exp) for jx, jy, exp in getattr(self, "_petal_jam_zones", []) if exp > obs.used_time
             ]
             self._petal_jam_zones.append((obs.ego.x, obs.ego.y, float(obs.used_time) + 25.0))
-            self._teb_on_repeated_block(obs, 2)
+            self._teb_on_repeated_block(obs, max(2, getattr(self, "_same_spot_rev_cnt", 0) + 1))
             if getattr(self, "state", "") in ("PATROL_SWEEP", "PETAL_CLOSEUP") and hasattr(self, "_rebuild_cw_sanctuary_ring"):
                 self._rebuild_cw_sanctuary_ring(obs, extra_laps=1.10)
             self.teb.reset()
+            if (not rear_npc_busy) and float(getattr(self, "_rear_clr_m", math.inf)) >= 1.95:
+                if self._teb_try_reverse(obs, threats, frame_id, "死锁破冰强退", urgent=True, max_len=2.4):
+                    print(f"[{tag.upper()} TEB-UNJAM] 静态死锁 >=4.0s -> 记入避障记忆并执行带转向强退脱困", flush=True)
+                    return self._hold(obs, self._active_gear, f"{tag}_teb_unjam")
             print(
-                f"[{tag.upper()} TEB-UNJAM] 静态死锁 >=5.2s 无法倒车 -> 记入避障记忆并重规划跳点脱困",
+                f"[{tag.upper()} TEB-UNJAM] 静态死锁 >=4.0s 无法倒车 -> 记入避障记忆并重规划跳点脱困",
                 flush=True,
             )
             return self._hold(obs, self._active_gear, f"{tag}_teb_unjam")

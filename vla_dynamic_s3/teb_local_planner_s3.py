@@ -61,13 +61,14 @@ class TebParams:
     lat_targets: tuple[float, ...] = (0.0, 1.5, -1.5, 2.8, -2.8, 4.0, -4.0)
     trans_lens: tuple[float, ...] = (5.5, 7.0, 9.0)
     speed_fracs: tuple[float, ...] = (1.0, 0.7, 0.45, 0.22)
-    static_margin: float = 0.24
-    dyn_margin: float = 0.46
+    static_margin: float = 0.22
+    dyn_margin: float = 0.38
     dyn_margin_growth: float = 0.08  # 预测越远越不确定：每秒额外放大裕度
     dyn_margin_max_extra: float = 0.24  # 远期动态不确定性裕度增量上限（防无上限膨胀）
     reverse_near_horizon_s: float = 2.8 # 仅当 <=2.8s 近时域内驻停确实会被撞才触发 reverse_dyn
-    reverse_lens: tuple[float, ...] = (1.6, 2.2)
-    reverse_speed: float = 0.75
+    reverse_lens: tuple[float, ...] = (1.6, 2.4, 3.0)
+    reverse_speed: float = 0.92
+    reverse_kappa: float = 0.22
 
 
 @dataclass
@@ -544,6 +545,104 @@ class TimedElasticBandPlanner:
             self._prev_qt = cands[best].prof.qt
         return res
 
+    def plan_reverse_escape(
+        self,
+        ego_x: float,
+        ego_y: float,
+        ego_yaw: float,
+        *,
+        prefer_steer_side: float = 0.0,
+        static_obs: Sequence[StaticBox2D] = (),
+        moving_npcs: Sequence[MovingNPCSample] = (),
+        now_t: float = 0.0,
+        now_frame: int = 0,
+        flow_fn: Callable[[float, float], tuple[float, float] | None] | None = None,
+        inside_fn: Callable[[float, float], float] | None = None,
+        risk_fn: Callable[[float, float], float] | None = None,
+    ) -> tuple[float, float]:
+        """评估带转向/直线倒车脱困轨迹：在满足后方静物、4D 动态 NPC 及边界护栏的前提下，优先选出能把车头摆向开阔区间的转向倒车弧 `(L, steer_side)`。"""
+        boxes = self.boxes_array(static_obs, ego_x, ego_y)
+        npc_p, npc_h = self.predict_npcs(moving_npcs, now_t, now_frame, flow_fn)
+        K = len(self.times)
+        s_ramp, _ = _ramp_profile(0.0, self.p.reverse_speed, self.times, 0.65, 0.95)
+
+        if abs(prefer_steer_side) > 0.1:
+            pref_sgn = 1.0 if prefer_steer_side > 0.0 else -1.0
+            sides = (pref_sgn, 0.0, -pref_sgn)
+        else:
+            sides = (0.0, 1.0, -1.0)
+        lens = tuple(sorted(self.p.reverse_lens, reverse=True))
+        specs: list[tuple[float, float]] = [(L, side) for L in lens for side in sides]
+        C = len(specs)
+        P_rev = np.empty((C, K, 2))
+        H_rev = np.empty((C, K))
+        S_rev = np.empty((C, K))
+        sin0, cos0 = math.sin(ego_yaw), math.cos(ego_yaw)
+        kap_base = max(0.05, float(getattr(self.p, "reverse_kappa", 0.22)))
+        for i, (L, side) in enumerate(specs):
+            s_t = np.minimum(s_ramp, L)
+            S_rev[i, :] = s_t
+            kap = kap_base * side
+            if abs(kap) < 1e-6:
+                P_rev[i, :, 0] = ego_x - s_t * cos0
+                P_rev[i, :, 1] = ego_y - s_t * sin0
+                H_rev[i, :] = ego_yaw
+            else:
+                h_t = ego_yaw - kap * s_t
+                H_rev[i, :] = h_t
+                P_rev[i, :, 0] = ego_x + (np.sin(h_t) - sin0) / kap
+                P_rev[i, :, 1] = ego_y - (np.cos(h_t) - cos0) / kap
+
+        st_all = self.static_gap(P_rev, H_rev, boxes, offsets=EGO_CIRCLE_OFFSETS)
+        dy_all = self.dyn_gap(P_rev, H_rev, npc_p, npc_h)
+        base_ex = max(0.0, float(inside_fn(ego_x, ego_y))) if inside_fn is not None else 0.0
+
+        best_score = -float("inf")
+        best_res = (0.0, 0.0)
+        for i, (L, side) in enumerate(specs):
+            s_t = S_rev[i]
+            k_move = np.where(s_t > 0.08)[0]
+            if k_move.size == 0:
+                k_move = np.arange(1, K)
+            rear_st = self.static_gap(
+                P_rev[i : i + 1, k_move, :], H_rev[i : i + 1, k_move], boxes, offsets=EGO_REAR_CIRCLE_OFFSETS
+            )
+            if float(rear_st.min()) < self.p.static_margin:
+                continue
+            front_st_min = float(st_all[i, k_move].min())
+            front_st_allow = min(0.16, float(st_all[i, 0]) - 0.06)
+            if front_st_min < front_st_allow:
+                continue
+            k_end = min(K, int(math.ceil((L / max(0.3, self.p.reverse_speed) + 1.0) / self.p.dt)) + 1)
+            if float(dy_all[i, :k_end].min()) < self.p.dyn_margin:
+                continue
+            if inside_fn is not None:
+                out_of_bounds = False
+                for kk in k_move:
+                    if float(inside_fn(float(P_rev[i, kk, 0]), float(P_rev[i, kk, 1]))) > base_ex + 0.35:
+                        out_of_bounds = True
+                        break
+                if out_of_bounds:
+                    continue
+
+            risk_pen = 0.0
+            if risk_fn is not None:
+                kf = int(k_move[-1])
+                risk_pen = 2.8 * float(risk_fn(float(P_rev[i, kf, 0]), float(P_rev[i, kf, 1])))
+            side_bonus = 0.0
+            if abs(prefer_steer_side) > 0.1:
+                if side * prefer_steer_side > 0.1:
+                    side_bonus = 2.2
+                elif abs(side) > 0.1:
+                    side_bonus = -0.4
+            elif abs(side) > 0.1:
+                side_bonus = 0.4
+            score = 1.6 * L + side_bonus - risk_pen
+            if score > best_score:
+                best_score = score
+                best_res = (float(L), float(side))
+        return best_res
+
     def plan_reverse_only(
         self,
         ego_x: float,
@@ -596,7 +695,7 @@ class TimedElasticBandPlanner:
     def _reverse_cands(self) -> list[_Cand]:
         out: list[_Cand] = []
         for L in self.p.reverse_lens:
-            s_t, v_t = _ramp_profile(0.0, self.p.reverse_speed, self.times, 0.6, 0.9)
+            s_t, v_t = _ramp_profile(0.0, self.p.reverse_speed, self.times, 0.65, 0.95)
             s_t = np.minimum(s_t, L)
             out.append(_Cand(None, "reverse", -self.p.reverse_speed, s_t, v_t, rev_len=L))
         return out

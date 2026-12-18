@@ -120,7 +120,7 @@ class NarrowCorridorPlanner:
         # 预投影障碍物四个角点到参考线 Frenet 坐标 (s, d)，剔除路线起终点以外发生端点截断的伪投影障碍
         obs_frenet_boxes: list[tuple[float, float, float, float, str]] = []
         for ob in local_static_obs:
-            corners = ob.corners(pad_l=0.10, pad_w=0.0)
+            corners = ob.corners(pad_l=0.03, pad_w=0.03)
             projs = [
                 project_onto_path(base_pts, base_s, cx, cy, start_idx=idx_lo, window_back=0, window_fwd=win_len)
                 for cx, cy in corners
